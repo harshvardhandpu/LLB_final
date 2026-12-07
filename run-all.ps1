@@ -21,14 +21,14 @@ function Get-ServiceProcess([string]$Name) {
     $pidFile = Join-Path $runDir "$Name.windows.pid"
     if (!(Test-Path $pidFile)) { return }
     $record = @(Get-Content -LiteralPath $pidFile)
-    if ($record.Count -ne 2 -or $record[0] -notmatch '^[1-9][0-9]*$') { return }
+    if ($record.Count -lt 2 -or $record[0] -notmatch '^[1-9][0-9]*$') { return }
     $process = Get-Process -Id $record[0] -ErrorAction SilentlyContinue
     if ($process -and $process.StartTime.ToUniversalTime().Ticks -eq $record[1]) {
         return $process
     }
 }
 
-function Start-ServiceProcess([string]$Name, [string]$Executable, [string[]]$Arguments, [string]$Directory) {
+function Start-ServiceProcess([string]$Name, [string]$Executable, [string[]]$Arguments, [string]$Directory, [int]$Port) {
     if (Get-ServiceProcess $Name) {
         Write-Host "$Name is already running."
         return
@@ -37,7 +37,7 @@ function Start-ServiceProcess([string]$Name, [string]$Executable, [string[]]$Arg
     $process = Start-Process -FilePath $Executable -ArgumentList $Arguments -WorkingDirectory $Directory `
         -RedirectStandardOutput (Join-Path $logDir "$Name.log") `
         -RedirectStandardError (Join-Path $logDir "$Name.error.log") -WindowStyle Hidden -PassThru
-    @($process.Id, $process.StartTime.ToUniversalTime().Ticks) |
+    @($process.Id, $process.StartTime.ToUniversalTime().Ticks, $Port) |
         Set-Content -LiteralPath (Join-Path $runDir "$Name.windows.pid")
 }
 
@@ -75,7 +75,12 @@ $mongoPort = if ($env:MONGO_PORT) { [int]$env:MONGO_PORT } else { 27017 }
 $database = if ($env:MONGO_DATABASE) { $env:MONGO_DATABASE } else { 'llb_mini' }
 $ports = @{ ai = $aiPort; auth = $authPort; backend = $backendPort; frontend = $frontendPort }
 foreach ($name in $ports.Keys) {
-    if (!(Get-ServiceProcess $name) -and (Test-LocalPort $ports[$name])) {
+    if (Get-ServiceProcess $name) {
+        $record = @(Get-Content -LiteralPath (Join-Path $runDir "$name.windows.pid"))
+        if ($record.Count -lt 3 -or $record[2] -ne $ports[$name]) {
+            throw "$name is already running with another configuration. Run .\stop-all.ps1 before changing ports."
+        }
+    } elseif (Test-LocalPort $ports[$name]) {
         throw "Port $($ports[$name]) is already in use. Stop the other $name service or choose a different port."
     }
 }
@@ -133,17 +138,17 @@ try {
     if (Test-LocalPort $mongoPort) {
         Write-Host "Using MongoDB on port $mongoPort."
     } else {
-        Start-ServiceProcess 'mongo' 'mongod' @('--bind_ip', '127.0.0.1', '--port', $mongoPort, '--dbpath', '.run/mongo-data') $PSScriptRoot
+        Start-ServiceProcess 'mongo' 'mongod' @('--bind_ip', '127.0.0.1', '--port', $mongoPort, '--dbpath', '.run/mongo-data') $PSScriptRoot $mongoPort
         Wait-Service -Name 'mongo' -Seconds 30 -Port $mongoPort
     }
-    Start-ServiceProcess 'ai' $python @('ai-service-python/app/main.py') $PSScriptRoot
-    Start-ServiceProcess 'auth' $python @('auth-service-python/app.py') $PSScriptRoot
+    Start-ServiceProcess 'ai' $python @('ai-service-python/app/main.py') $PSScriptRoot $aiPort
+    Start-ServiceProcess 'auth' $python @('auth-service-python/app.py') $PSScriptRoot $authPort
     $javaArgs = @('-jar', 'backend-springboot/target/legal-document-analyzer-1.0.0.jar',
         '--server.address=127.0.0.1', "--server.port=$backendPort",
         "--spring.data.mongodb.uri=$env:MONGO_URI", "--ai.service.url=http://127.0.0.1:$aiPort")
-    Start-ServiceProcess 'backend' 'java' $javaArgs $PSScriptRoot
+    Start-ServiceProcess 'backend' 'java' $javaArgs $PSScriptRoot $backendPort
     $nodeArgs = @('node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', $frontendPort, '--strictPort')
-    Start-ServiceProcess 'frontend' 'node' $nodeArgs (Join-Path $PSScriptRoot 'frontend')
+    Start-ServiceProcess 'frontend' 'node' $nodeArgs (Join-Path $PSScriptRoot 'frontend') $frontendPort
 
     Wait-Service -Name 'auth' -Seconds 30 -Url "$env:AUTH_SERVICE_URL/api/auth/health" | Out-Null
     Wait-Service -Name 'backend' -Seconds 60 -Url "$env:BACKEND_URL/api/documents/health" | Out-Null

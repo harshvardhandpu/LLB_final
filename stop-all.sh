@@ -15,9 +15,9 @@ stop_from_pid_file() {
     fi
 
     local pid
-    pid="$(cat "$pid_file")"
+    read -r pid <"$pid_file" || pid=
 
-    if [[ -n "$pid" ]] && kill -0 "$pid" >/dev/null 2>&1; then
+    if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" >/dev/null 2>&1; then
         echo "Stopping $name (pid $pid)"
         kill -- "-$pid" >/dev/null 2>&1 || kill "$pid"
 

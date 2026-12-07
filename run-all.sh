@@ -38,7 +38,15 @@ is_running() {
 check_port() {
     local name="$1"
     local port="$2"
-    if ! is_running "$name" && port_is_open "$port"; then
+    if is_running "$name"; then
+        local pid_file="$PID_DIR/$name.pid"
+        local running_port
+        running_port="$(sed -n '2p' "$pid_file")"
+        if [[ "$running_port" != "$port" ]]; then
+            echo "$name is already running with another configuration. Run ./stop-all.sh before changing ports." >&2
+            exit 1
+        fi
+    elif port_is_open "$port"; then
         echo "Port $port is already in use. Stop the other $name service or choose a different port." >&2
         exit 1
     fi
@@ -66,7 +74,8 @@ wait_for() {
 
 start_service() {
     local name="$1"
-    shift
+    local port="$2"
+    shift 2
     if is_running "$name"; then
         echo "$name is already running."
         return
@@ -74,7 +83,7 @@ start_service() {
     echo "Starting $name..."
     nohup python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@" \
         </dev/null >"$LOG_DIR/$name.log" 2>&1 &
-    echo $! >"$PID_DIR/$name.pid"
+    printf '%s\n' "$!" "$port" >"$PID_DIR/$name.pid"
 }
 
 check_port ai "$AI_PORT"
@@ -124,16 +133,16 @@ fi
 if port_is_open "$MONGO_PORT"; then
     echo "Using MongoDB on port $MONGO_PORT."
 else
-    start_service mongo mongod --bind_ip 127.0.0.1 --port "$MONGO_PORT" --dbpath "$PID_DIR/mongo-data"
+    start_service mongo "$MONGO_PORT" mongod --bind_ip 127.0.0.1 --port "$MONGO_PORT" --dbpath "$PID_DIR/mongo-data"
     wait_for mongo "$MONGO_PORT" 30
 fi
-start_service ai env PYTHONUNBUFFERED=1 FLASK_DEBUG=0 AI_HOST=127.0.0.1 AI_PORT="$AI_PORT" \
+start_service ai "$AI_PORT" env PYTHONUNBUFFERED=1 FLASK_DEBUG=0 AI_HOST=127.0.0.1 AI_PORT="$AI_PORT" \
     "$AI_VENV/bin/python" "$PROJECT_ROOT/ai-service-python/app/main.py"
-start_service auth env PYTHONUNBUFFERED=1 FLASK_DEBUG=0 AUTH_HOST=127.0.0.1 AUTH_PORT="$AUTH_PORT" \
+start_service auth "$AUTH_PORT" env PYTHONUNBUFFERED=1 FLASK_DEBUG=0 AUTH_HOST=127.0.0.1 AUTH_PORT="$AUTH_PORT" \
     "$AI_VENV/bin/python" "$PROJECT_ROOT/auth-service-python/app.py"
-start_service backend java -jar "$BACKEND_JAR" --server.address=127.0.0.1 --server.port="$BACKEND_PORT" \
+start_service backend "$BACKEND_PORT" java -jar "$BACKEND_JAR" --server.address=127.0.0.1 --server.port="$BACKEND_PORT" \
     --spring.data.mongodb.uri="$MONGO_URI" --ai.service.url="http://127.0.0.1:$AI_PORT"
-start_service frontend env AUTH_SERVICE_URL="http://127.0.0.1:$AUTH_PORT" BACKEND_URL="http://127.0.0.1:$BACKEND_PORT" \
+start_service frontend "$FRONTEND_PORT" env AUTH_SERVICE_URL="http://127.0.0.1:$AUTH_PORT" BACKEND_URL="http://127.0.0.1:$BACKEND_PORT" \
     npm --prefix "$PROJECT_ROOT/frontend" run dev -- --host 127.0.0.1 --port "$FRONTEND_PORT" --strictPort
 
 wait_for auth "http://127.0.0.1:$AUTH_PORT/api/auth/health" 30

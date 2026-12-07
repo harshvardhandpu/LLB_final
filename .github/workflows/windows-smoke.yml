@@ -46,6 +46,15 @@ jobs:
         run: |
           try {
             .\run-windows.ps1
+            $env:FRONTEND_PORT = '13000'
+            try {
+              .\run-windows.ps1
+              throw 'Launcher accepted a different port for an already-running service.'
+            } catch {
+              if ($_ -notlike '*already running with another configuration*') { throw }
+            } finally {
+              Remove-Item Env:FRONTEND_PORT
+            }
             $base = 'http://127.0.0.1:3000'
             $user = @{
               username = 'ci-windows'
