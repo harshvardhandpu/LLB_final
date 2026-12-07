@@ -8,8 +8,6 @@ import logging
 import os
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from transformers import pipeline
-import torch
 import re
 from datetime import datetime
 
@@ -137,31 +135,36 @@ OBLIGATION_PATTERNS = [
     r'\bshall pay\b'
 ]
 
-def initialize_models():
-    """Initialize all NLP models on startup"""
-    global nlp_models
-    try:
-        logger.info("Loading NLP models...")
-        
-        # Summarization pipeline
-        nlp_models['summarizer'] = pipeline(
-            "summarization",
-            model="sshleifer/distilbart-cnn-12-6",
-            device=0 if torch.cuda.is_available() else -1
-        )
-        
-        # Zero-shot classification for clause types
-        nlp_models['zero_shot_classifier'] = pipeline(
-            "zero-shot-classification",
-            model="valhalla/distilbart-mnli-12-3",
-            device=0 if torch.cuda.is_available() else -1
-        )
+MODEL_SPECS = {
+    'summarizer': ('summarization', 'sshleifer/distilbart-cnn-12-6'),
+    'zero_shot_classifier': ('zero-shot-classification', 'valhalla/distilbart-mnli-12-3'),
+}
+model_load_errors = {}
 
-        logger.info("Models loaded successfully")
-        return True
-    except Exception as e:
-        logger.error(f"Error loading models: {str(e)}")
-        return False
+def initialize_models():
+    """Load each NLP model independently. A model that fails to load is recorded
+    in model_load_errors and the service falls back to rule-based logic for it."""
+    from transformers import pipeline
+    import torch
+
+    device = 0 if torch.cuda.is_available() else -1
+    for key, (task, model_name) in MODEL_SPECS.items():
+        try:
+            logger.info(f"Loading {model_name} ...")
+            nlp_models[key] = pipeline(task, model=model_name, device=device)
+            model_load_errors.pop(key, None)
+        except Exception as e:
+            model_load_errors[key] = str(e)[:300]
+            logger.error(f"Could not load {model_name}: {e}. Falling back to rule-based {key}.")
+    logger.info(f"Models loaded: {sorted(nlp_models)}; missing: {sorted(model_load_errors)}")
+    return not model_load_errors
+
+def analysis_mode():
+    if all(key in nlp_models for key in MODEL_SPECS):
+        return 'ai_models'
+    if nlp_models:
+        return 'partial_ai_models'
+    return 'rule_based_fallback'
 
 def chunk_text(text, max_chunk_length=1024):
     """Split text into chunks for processing"""
@@ -184,6 +187,24 @@ def chunk_text(text, max_chunk_length=1024):
 
 def normalize_whitespace(text):
     return re.sub(r'\s+', ' ', text or '').strip()
+
+def is_numbered_title(line):
+    """True for short numbered titles like '6. TERMINATION' or '2) Rent and Deposits'.
+
+    Numbered sentences such as '6.1 This Agreement may be terminated by ...' are
+    clause *bodies*, not headings, and must stay inside their parent section.
+    """
+    match = re.match(r'^\d+(?:\.\d+)*[\).\s-]+([A-Za-z].*)$', line)
+    if not match:
+        return False
+    title = match.group(1).strip()
+    words = title.split()
+    if len(words) > 8 or len(title) > 80:
+        return False
+    if title.isupper():
+        return True
+    # Title-case style heading without sentence punctuation
+    return not title.endswith(('.', ';', ',')) and not re.search(r'\b(shall|will|must|may)\b', title, re.IGNORECASE)
 
 def split_into_legal_sections(text):
     """Split legal text into section-like blocks using headings and numbering."""
@@ -208,7 +229,7 @@ def split_into_legal_sections(text):
                 current_lines.append('')
             continue
 
-        is_numbered_heading = bool(re.match(r'^\d+(?:\.\d+)*[\).\s-]+[A-Za-z]', raw_line))
+        is_numbered_heading = is_numbered_title(raw_line)
         is_upper_heading = raw_line.isupper() and 3 <= len(raw_line.split()) <= 8
 
         if is_numbered_heading or is_upper_heading:
@@ -228,7 +249,7 @@ def split_into_legal_sections(text):
 def infer_clause_type_from_heading(heading):
     heading_lower = heading.lower()
     for clause_type, hints in SECTION_HEADING_HINTS.items():
-        if any(hint in heading_lower for hint in hints):
+        if any(re.search(r'\b' + re.escape(hint) + r'\b', heading_lower) for hint in hints):
             return clause_type
     return None
 
@@ -261,6 +282,20 @@ def score_clause_candidates(text):
         for clause_type in CLAUSE_TYPES
     }
 
+def keyword_clause_fallback(section_text):
+    """Used only when the zero-shot model is not available."""
+    scores = score_clause_candidates(section_text)
+    best_type, best_hits = max(scores.items(), key=lambda item: item[1])
+    if best_hits < 2:
+        return None
+    return {
+        'type': best_type,
+        'confidence': min(0.5 + 0.05 * best_hits, 0.7),
+        'severity_level': 'medium',
+        'explanation': f"Detected {best_type} clause by keyword match ({best_hits} keywords; AI classifier not loaded)",
+        'is_risky': best_type in ['liability', 'penalty', 'termination']
+    }
+
 def detect_clause_type(section_text, heading):
     """Use heading hints first, then zero-shot classification with a rejection threshold."""
     heading_label = infer_clause_type_from_heading(heading)
@@ -272,6 +307,9 @@ def detect_clause_type(section_text, heading):
             'explanation': f"Detected from section heading '{heading}'",
             'is_risky': heading_label in ['liability', 'penalty', 'termination']
         }
+
+    if 'zero_shot_classifier' not in nlp_models:
+        return keyword_clause_fallback(section_text)
 
     try:
         result = nlp_models['zero_shot_classifier'](
@@ -555,6 +593,17 @@ def extract_sections(text):
     sections = split_into_legal_sections(text)
     return {section['heading']: 1 for section in sections}
 
+def remove_party_variants(parties):
+    """Drop a party string that just extends another one (e.g. the same name with a trailing '(Hereinafter...')."""
+    result = []
+    for party in parties:
+        lower = party.lower()
+        if any(lower.startswith(kept.lower()) for kept in result):
+            continue
+        result = [kept for kept in result if not kept.lower().startswith(lower)]
+        result.append(party)
+    return result
+
 def extract_entities(text):
     """Extract key entities from legal document"""
     entities = {
@@ -604,7 +653,7 @@ def extract_entities(text):
 
     entities['dates'] = deduplicate_preserve_order(entities['dates'])
     entities['amounts'] = deduplicate_preserve_order(entities['amounts'])
-    entities['parties'] = deduplicate_preserve_order(entities['parties'])
+    entities['parties'] = remove_party_variants(deduplicate_preserve_order(entities['parties']))
     entities['locations'] = extract_locations(text)
     entities['sections_found'] = len(split_into_legal_sections(text))
     
@@ -635,6 +684,20 @@ def classify_clauses(text):
     
     return clauses
 
+def extractive_summary(section_texts, max_sentences=4):
+    """Fallback when the summarization model is unavailable: first sentence of
+    the most informative sections, clearly labelled as extractive."""
+    picked = []
+    for section_text in section_texts:
+        sentences = [s for s in re.split(r'(?<=[.!?])\s+', section_text) if len(s) > 40]
+        if sentences:
+            picked.append(sentences[0][:300])
+        if len(picked) >= max_sentences:
+            break
+    if not picked:
+        return "No summary available"
+    return "[Extractive summary - AI summarizer not loaded] " + " ".join(picked)
+
 def summarize_text(text):
     """Generate abstractive summary of document"""
     try:
@@ -662,6 +725,9 @@ def summarize_text(text):
             if normalized and normalized not in seen_texts:
                 seen_texts.add(normalized)
                 unique_section_texts.append(normalized)
+
+        if 'summarizer' not in nlp_models:
+            return extractive_summary(unique_section_texts)
 
         chunk_summaries = []
         for chunk in unique_section_texts[:4]:
@@ -808,7 +874,12 @@ def analyze_risks(text):
                 'Penalty or damages clause may become costly for the signer'
             ))
 
-        if re.search(r'\b(?:deposit|security deposit|advance)\b', combined, re.IGNORECASE) and contains_money_reference(combined):
+        already_flagged_deposit = any(
+            r['risk_category'] == 'financial_lock_in_risk' and r['affected_clause'] == heading[:100] for r in risks
+        )
+        if (not already_flagged_deposit
+                and re.search(r'\b(?:deposit|advance (?:payment|amount|sum|money))\b', combined, re.IGNORECASE)
+                and contains_money_reference(combined)):
             risks.append(build_risk(
                 'financial_lock_in_risk',
                 'medium',
@@ -1184,6 +1255,13 @@ def build_questions_to_ask(risks, obligations, overview):
 
 # ==================== API Endpoints ====================
 
+def get_request_text():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return ''
+    text = data.get('text', '')
+    return text if isinstance(text, str) else ''
+
 @app.route('/health', methods=['GET'])
 def health_check():
     """Health check endpoint"""
@@ -1191,6 +1269,9 @@ def health_check():
         'status': 'healthy',
         'service': 'Legal Document Analyzer AI Service',
         'version': '1.0.0',
+        'analysis_mode': analysis_mode(),
+        'models_loaded': sorted(nlp_models),
+        'model_errors': model_load_errors,
         'timestamp': datetime.now().isoformat()
     })
 
@@ -1198,8 +1279,7 @@ def health_check():
 def analyze():
     """Main analysis endpoint"""
     try:
-        data = request.get_json()
-        text = data.get('text', '')
+        text = get_request_text()
         
         if not text or len(text) < 50:
             return jsonify({'error': 'Invalid or empty text'}), 400
@@ -1228,6 +1308,7 @@ def analyze():
             'obligations': obligations,
             'glossary': glossary,
             'questions_to_ask': questions_to_ask,
+            'analysis_mode': analysis_mode(),
         }
         
         pros, cons = analyze_pros_cons(text)
@@ -1244,8 +1325,7 @@ def analyze():
 def extract_entities_endpoint():
     """Entity extraction endpoint"""
     try:
-        data = request.get_json()
-        text = data.get('text', '')
+        text = get_request_text()
         
         if not text:
             return jsonify({'error': 'Empty text'}), 400
@@ -1261,8 +1341,7 @@ def extract_entities_endpoint():
 def classify_clauses_endpoint():
     """Clause classification endpoint"""
     try:
-        data = request.get_json()
-        text = data.get('text', '')
+        text = get_request_text()
         
         if not text:
             return jsonify({'error': 'Empty text'}), 400
@@ -1278,8 +1357,7 @@ def classify_clauses_endpoint():
 def summarize_endpoint():
     """Summarization endpoint"""
     try:
-        data = request.get_json()
-        text = data.get('text', '')
+        text = get_request_text()
         
         if not text:
             return jsonify({'error': 'Empty text'}), 400
@@ -1295,8 +1373,7 @@ def summarize_endpoint():
 def simplify_endpoint():
     """Text simplification endpoint"""
     try:
-        data = request.get_json()
-        text = data.get('text', '')
+        text = get_request_text()
         
         if not text:
             return jsonify({'error': 'Empty text'}), 400
@@ -1312,8 +1389,7 @@ def simplify_endpoint():
 def risk_analysis_endpoint():
     """Risk analysis endpoint"""
     try:
-        data = request.get_json()
-        text = data.get('text', '')
+        text = get_request_text()
         
         if not text:
             return jsonify({'error': 'Empty text'}), 400
@@ -1379,6 +1455,9 @@ def test():
     return jsonify(result)
 
 if __name__ == '__main__':
-    initialize_models()
+    if os.environ.get('SKIP_MODEL_LOAD') == '1':
+        logger.warning("SKIP_MODEL_LOAD=1: running in rule-based fallback mode without AI models")
+    else:
+        initialize_models()
     logger.info("Starting Legal Document Analyzer AI Service on port 5000")
     app.run(debug=os.environ.get("FLASK_DEBUG") == "1", host='0.0.0.0', port=5000)

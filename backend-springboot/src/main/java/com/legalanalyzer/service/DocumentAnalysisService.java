@@ -62,6 +62,7 @@ public class DocumentAnalysisService {
             response.setObligations(getMapList(analysisResult, "obligations"));
             response.setQuestionsToAsk(getStringList(analysisResult, "questions_to_ask"));
             response.setGlossary(getStringMapList(analysisResult, "glossary"));
+            response.setAnalysisMode(getString(analysisResult, "analysis_mode"));
 
             // Process clauses
             List<KeyClause> keyClauses = processKeyClauses(getList(analysisResult, "key_clauses"));

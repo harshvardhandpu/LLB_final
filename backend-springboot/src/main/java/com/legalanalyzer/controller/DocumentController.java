@@ -37,10 +37,10 @@ public class DocumentController {
             }
 
             String fileName = file.getOriginalFilename();
-            if (fileName == null || (!fileName.toLowerCase().endsWith(".pdf") && 
-                !fileName.toLowerCase().endsWith(".docx"))) {
+            String lowerName = fileName == null ? "" : fileName.toLowerCase();
+            if (!lowerName.endsWith(".pdf") && !lowerName.endsWith(".docx") && !lowerName.endsWith(".txt")) {
                 return ResponseEntity.badRequest()
-                    .body(Map.of("error", "Only PDF and DOCX files are supported"));
+                    .body(Map.of("error", "Only PDF, DOCX and TXT files are supported"));
             }
 
             // Analyze document
@@ -92,7 +92,7 @@ public class DocumentController {
         analyze.put("path", "/api/documents/analyze");
         analyze.put("description", "Upload and analyze a legal document");
         analyze.put("parameters", Map.of(
-            "file", "MultipartFile (PDF or DOCX)"
+            "file", "MultipartFile (PDF, DOCX or TXT)"
         ));
         endpoints.put("analyze", analyze);
         

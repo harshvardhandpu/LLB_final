@@ -2,9 +2,51 @@
 
 An AI-powered system for analyzing legal documents with a focus on Indian legal context (Bharatiya Nyaya Sanhita, Indian Contract Act, etc.).
 
+## 🚀 Quick start (read this first)
+
+**You need:** Python 3.10+, Java 17+, Maven 3.8+, Node.js 20+, MongoDB (local `mongod`, or `docker run -d -p 27017:27017 mongo:7`).
+
+| OS | Start everything | Stop everything |
+|----|------------------|-----------------|
+| Linux / macOS | `./run-all.sh` | `./stop-all.sh` |
+| Windows | `run-windows.ps1` (PowerShell) | `stop-all.bat` |
+
+Then open http://localhost:3000, register an account, and upload a PDF, DOCX or TXT file
+(try `sample-documents/rental-agreement.txt`).
+
+The first start downloads two Hugging Face models (~1.5 GB) and needs internet access to `huggingface.co`.
+If the models cannot be loaded, the AI service still starts in a **rule-based fallback mode**:
+`GET http://localhost:5000/health` shows `"analysis_mode": "rule_based_fallback"`, the summary is
+labelled *"Extractive summary - AI summarizer not loaded"*, and the UI shows the mode.
+To skip the model download on purpose: `SKIP_MODEL_LOAD=1 ./run-all.sh`.
+
+| Service | Port | Health check |
+|---------|------|--------------|
+| Frontend (React/Vite) | 3000 | http://localhost:3000 |
+| Spring Boot API | 8080 | http://localhost:8080/api/documents/health |
+| AI service (Flask) | 5000 | http://localhost:5000/health |
+| Auth service (Flask) | 5001 | http://localhost:5001/api/auth/health |
+| MongoDB | 27017 | – |
+
+## 🧪 Running the tests
+
+```bash
+./run-tests.sh            # Linux/macOS: all suites
+./run-tests.sh python     # AI + auth service tests only (~5 s, no MongoDB or models needed)
+./run-tests.sh backend    # Spring Boot JUnit tests (needs Maven)
+./run-tests.sh frontend   # ESLint + production build
+```
+On Windows: `.\run-tests.ps1` (or `.\run-tests.ps1 -Only python`).
+
+What the tests cover: section splitting, entity extraction, clause and risk rules, every AI-service
+endpoint and its input validation (`ai-service-python/tests`), the full register/login/JWT/analysis-history
+flow against an in-memory MongoDB (`auth-service-python/tests`), and the upload → parse → AI response
+mapping in the backend with the AI service mocked (`backend-springboot/src/test`).
+They do **not** test the quality of the AI model output (summaries / zero-shot labels).
+
 ## 🎯 Features
 
-- **Document Upload**: Support for PDF and DOCX files (up to 50MB)
+- **Document Upload**: Support for PDF, DOCX and TXT files (up to 50MB)
 - **Information Extraction**: Automatically extract parties, dates, amounts, locations
 - **Clause Classification**: Identify liability, termination, penalties, indemnification, etc.
 - **Document Summarization**: Generate concise TL;DR summaries

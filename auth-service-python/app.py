@@ -27,13 +27,16 @@ def health():
 
 @app.route('/api/auth/register', methods=['POST'])
 def register():
-    data = request.get_json()
-    username = data.get('username')
-    email = data.get('email')
-    password = data.get('password')
+    data = request.get_json(silent=True) or {}
+    username = (data.get('username') or '').strip()
+    email = (data.get('email') or '').strip()
+    password = data.get('password') or ''
 
     if not username or not email or not password:
         return jsonify({"error": "Missing required fields"}), 400
+
+    if len(password) < 6:
+        return jsonify({"error": "Password must be at least 6 characters"}), 400
 
     if mongo.db.users.find_one({"$or": [{"username": username}, {"email": email}]}):
         return jsonify({"error": "Username or email already exists"}), 409
@@ -56,9 +59,12 @@ def register():
 
 @app.route('/api/auth/login', methods=['POST'])
 def login():
-    data = request.get_json()
-    username = data.get('username')
-    password = data.get('password')
+    data = request.get_json(silent=True) or {}
+    username = (data.get('username') or '').strip()
+    password = data.get('password') or ''
+
+    if not username or not password:
+        return jsonify({"error": "Username and password are required"}), 400
 
     user = mongo.db.users.find_one({"username": username})
 
@@ -89,9 +95,9 @@ def get_user():
 @jwt_required()
 def save_analysis():
     current_user_id = get_jwt_identity()
-    data = request.get_json()
+    data = request.get_json(silent=True)
     
-    if not data:
+    if not data or not isinstance(data, dict):
         return jsonify({"error": "No analysis data provided"}), 400
         
     analysis_record = {

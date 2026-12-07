@@ -38,3 +38,6 @@ data/db/
 Thumbs.db
 .run/
 .run/
+
+# Tests
+.pytest_cache/

@@ -56,6 +56,9 @@ public class AnalysisResponse {
     @JsonProperty("document_length")
     private int documentLength;
 
+    @JsonProperty("analysis_mode")
+    private String analysisMode;
+
     private String status;
 
     private String error;

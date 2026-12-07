@@ -28,8 +28,10 @@ public class DocumentParser {
             return extractTextFromPDF(file.getInputStream());
         } else if (fileName != null && fileName.toLowerCase().endsWith(".docx")) {
             return extractTextFromDOCX(file.getInputStream());
+        } else if (fileName != null && fileName.toLowerCase().endsWith(".txt")) {
+            return new String(file.getBytes(), java.nio.charset.StandardCharsets.UTF_8);
         } else {
-            throw new IllegalArgumentException("Unsupported file format. Please upload PDF or DOCX files.");
+            throw new IllegalArgumentException("Unsupported file format. Please upload PDF, DOCX or TXT files.");
         }
     }
 

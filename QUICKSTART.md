@@ -1,5 +1,10 @@
 # ⚡ Quick Start Guide
 
+> **Easiest path:** `./run-all.sh` (Linux/macOS) or `run-windows.ps1` (Windows) starts all five
+> pieces (MongoDB, AI service, auth service, backend, frontend). Run tests with `./run-tests.sh`.
+> The manual steps below are only needed if you want to start services one by one.
+> Note: the auth service (port 5001) and MongoDB are required for login, and the frontend runs with `npm run dev`, not `python -m http.server`.
+
 Get the Legal Document Analyzer running in 15 minutes!
 
 ## Prerequisites Check
@@ -78,7 +83,7 @@ npx http-server -p 3000
 
 1. Go to `http://localhost:3000`
 2. Download sample: `sample-documents/rental-agreement.txt`
-3. Convert to PDF (or upload .txt directly)
+3. Upload the .txt directly (PDF and DOCX also work)
 4. Upload file
 5. Wait 30-60 seconds
 6. Check results

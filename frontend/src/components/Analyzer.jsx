@@ -7,7 +7,7 @@ function Analyzer({ user, onLogout }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [results, setResults] = useState(null);
-  const [startTime, setStartTime] = useState(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState(null);
   const fileInputRef = useRef(null);
 
   const formatFileSize = (bytes) => {
@@ -36,8 +36,9 @@ function Analyzer({ user, onLogout }) {
     const selected = files[0];
     setFile(selected);
 
-    if (!selected.name.toLowerCase().endsWith('.pdf') && !selected.name.toLowerCase().endsWith('.docx')) {
-      setError('Only PDF and DOCX files are supported');
+    const lowerName = selected.name.toLowerCase();
+    if (!['.pdf', '.docx', '.txt'].some(ext => lowerName.endsWith(ext))) {
+      setError('Only PDF, DOCX and TXT files are supported');
       return;
     }
     if (selected.size > 50 * 1024 * 1024) {
@@ -47,7 +48,8 @@ function Analyzer({ user, onLogout }) {
 
     setLoading(true);
     setError('');
-    setStartTime(Date.now());
+    setElapsedSeconds(null);
+    const startedAt = Date.now();
 
     try {
       const formData = new FormData();
@@ -72,6 +74,7 @@ function Analyzer({ user, onLogout }) {
       }
       
       data.fileName = selected.name;
+      setElapsedSeconds((Date.now() - startedAt) / 1000);
       setResults(data);
 
       // Save to MongoDB via auth-service
@@ -227,12 +230,12 @@ function Analyzer({ user, onLogout }) {
                     <p className="upload-description">Drag and drop your legal document or click anywhere in this panel to select a file for analysis.</p>
 
                     <div className="upload-meta">
-                      <span className="meta-chip">PDF / DOCX</span>
+                      <span className="meta-chip">PDF / DOCX / TXT</span>
                       <span className="meta-chip">Up to 50MB</span>
                       <span className="meta-chip">Summary + risk review</span>
                     </div>
 
-                    <input type="file" ref={fileInputRef} onChange={handleFileSelect} accept=".pdf,.docx" hidden />
+                    <input type="file" ref={fileInputRef} onChange={handleFileSelect} accept=".pdf,.docx,.txt" hidden />
                     <button className="btn btn-primary" onClick={(e) => { e.stopPropagation(); fileInputRef.current?.click(); }}>Choose Document</button>
 
                     {file && (
@@ -304,8 +307,12 @@ function Analyzer({ user, onLogout }) {
               <div className="card info-card">
                 <h2>Key Information</h2>
                 <div className="info-grid">
-                  <div className="info-item"><strong>Document Size</strong><span>{formatFileSize(results.document_length)}</span></div>
-                  <div className="info-item"><strong>Analysis Time</strong><span>{((Date.now() - startTime) / 1000).toFixed(2)}s</span></div>
+                  <div className="info-item"><strong>File Size</strong><span>{formatFileSize(file?.size)}</span></div>
+                  <div className="info-item"><strong>Extracted Text</strong><span>{(results.document_length || 0).toLocaleString()} characters</span></div>
+                  <div className="info-item"><strong>Analysis Time</strong><span>{elapsedSeconds != null ? `${elapsedSeconds.toFixed(2)}s` : 'N/A'}</span></div>
+                  {results.analysis_mode && results.analysis_mode !== 'ai_models' && (
+                    <div className="info-item"><strong>Analysis Mode</strong><span>Rule-based fallback (AI models not loaded)</span></div>
+                  )}
                   <div className="info-item"><strong>File Name</strong><span>{results.fileName || file?.name || 'Unknown'}</span></div>
                 </div>
               </div>

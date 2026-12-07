@@ -137,7 +137,11 @@ require_cmd java
 require_cmd curl
 require_cmd mvn
 require_cmd npm
-require_cmd mongod
+if ! command -v mongod >/dev/null 2>&1 && ! (echo >/dev/tcp/127.0.0.1/27017) >/dev/null 2>&1; then
+    echo "MongoDB is required for login/registration but 'mongod' was not found and nothing is listening on 27017." >&2
+    echo "Install MongoDB Community Server (or run: docker run -d -p 27017:27017 mongo:7) and re-run." >&2
+    exit 1
+fi
 
 setup_python_env
 setup_frontend
@@ -161,7 +165,7 @@ if ! is_running "$AI_PID_FILE"; then
         rm -f "$AI_PID_FILE"
     else
         echo "Starting AI service..."
-        start_detached "$AI_PID_FILE" "$AI_LOG" env PYTHONUNBUFFERED=1 FLASK_DEBUG=0 "$AI_VENV/bin/python" "$AI_APP"
+        start_detached "$AI_PID_FILE" "$AI_LOG" env PYTHONUNBUFFERED=1 FLASK_DEBUG=0 SKIP_MODEL_LOAD="${SKIP_MODEL_LOAD:-0}" "$AI_VENV/bin/python" "$AI_APP"
     fi
 else
     echo "AI service already running"
@@ -204,7 +208,8 @@ else
 fi
 
 wait_for_tcp "127.0.0.1" "27017" "MongoDB" 30 1
-wait_for_url "http://127.0.0.1:5000/health" "AI service" 180 2
+wait_for_url "http://127.0.0.1:5000/health" "AI service" 300 2
+echo "AI service model status: $(curl -fsS http://127.0.0.1:5000/health | grep -o '"analysis_mode":"[a-z_]*"')"
 wait_for_url "http://127.0.0.1:5001/api/auth/health" "Auth service" 30 1
 wait_for_url "http://127.0.0.1:8080/api/documents/health" "Spring backend" 60 2
 wait_for_url "http://127.0.0.1:3000" "Frontend" 30 1

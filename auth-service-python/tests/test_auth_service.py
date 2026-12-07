@@ -1,0 +1,99 @@
+"""Tests for the auth service, using mongomock instead of a real MongoDB."""
+import os
+import sys
+
+import mongomock
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import app as auth_app  # noqa: E402
+
+
+@pytest.fixture
+def client(monkeypatch):
+    fake_db = mongomock.MongoClient().db
+    monkeypatch.setattr(auth_app.mongo, "db", fake_db, raising=False)
+    auth_app.app.config["TESTING"] = True
+    return auth_app.app.test_client()
+
+
+def register(client, username="alice", email="alice@example.com", password="secret123"):
+    return client.post("/api/auth/register", json={"username": username, "email": email, "password": password})
+
+
+def test_health(client):
+    assert client.get("/api/auth/health").get_json()["status"] == "healthy"
+
+
+def test_register_login_me_flow(client):
+    resp = register(client)
+    assert resp.status_code == 201
+    assert resp.get_json()["user"]["username"] == "alice"
+
+    login = client.post("/api/auth/login", json={"username": "alice", "password": "secret123"})
+    assert login.status_code == 200
+    token = login.get_json()["token"]
+
+    me = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me.status_code == 200
+    assert me.get_json()["user"]["email"] == "alice@example.com"
+
+
+def test_password_is_hashed_not_stored(client):
+    register(client)
+    user = auth_app.mongo.db.users.find_one({"username": "alice"})
+    assert "password" not in user
+    assert user["password_hash"] != "secret123"
+
+
+def test_duplicate_user_rejected(client):
+    register(client)
+    assert register(client).status_code == 409
+
+
+def test_wrong_password_rejected(client):
+    register(client)
+    resp = client.post("/api/auth/login", json={"username": "alice", "password": "nope"})
+    assert resp.status_code == 401
+
+
+@pytest.mark.parametrize("body", [{}, {"username": "alice"}, {"password": "x"}])
+def test_login_missing_fields_is_400_not_500(client, body):
+    assert client.post("/api/auth/login", json=body).status_code == 400
+
+
+def test_bad_json_is_400_not_500(client):
+    resp = client.post("/api/auth/register", data="garbage", content_type="text/plain")
+    assert resp.status_code == 400
+    resp = client.post("/api/auth/login", data="garbage", content_type="text/plain")
+    assert resp.status_code == 400
+
+
+def test_short_password_rejected(client):
+    assert register(client, password="123").status_code == 400
+
+
+def test_me_requires_token(client):
+    assert client.get("/api/auth/me").status_code == 401
+
+
+def test_save_and_list_analyses(client):
+    token = register(client).get_json()["token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    saved = client.post("/api/analyses", json={"fileName": "lease.txt", "document_length": 1234}, headers=headers)
+    assert saved.status_code == 201
+    listed = client.get("/api/analyses", headers=headers).get_json()["analyses"]
+    assert len(listed) == 1 and listed[0]["file_name"] == "lease.txt"
+
+    # another user cannot see it
+    other = register(client, "bob", "bob@example.com").get_json()["token"]
+    assert client.get("/api/analyses", headers={"Authorization": f"Bearer {other}"}).get_json()["analyses"] == []
+
+
+def test_save_analysis_requires_body(client):
+    token = register(client).get_json()["token"]
+    resp = client.post("/api/analyses", data="x", content_type="text/plain",
+                       headers={"Authorization": f"Bearer {token}"})
+    assert resp.status_code == 400
