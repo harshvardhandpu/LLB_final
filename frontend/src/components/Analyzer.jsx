@@ -1,4 +1,5 @@
 import { useState, useRef } from 'react';
+import CodexReview from './CodexReview.jsx';
 import SourceEvidence, { SourceButton } from './SourceEvidence.jsx';
 import { findSourceMatches } from '../sourceEvidence.js';
 
@@ -323,6 +324,15 @@ function Analyzer({ user, token, onLogout }) {
                 <h2>Document Summary</h2>
                 <div className="summary-content">{results.summary || 'No summary generated'}</div>
               </div>
+
+              {source && (
+                <CodexReview
+                  source={source}
+                  token={token}
+                  signerRole={results.analysis_overview?.signer_context}
+                  onOpenEvidence={openEvidence}
+                />
+              )}
 
               {results.plain_language_guide && Object.keys(results.plain_language_guide).length > 0 && (
                 <div className="card">

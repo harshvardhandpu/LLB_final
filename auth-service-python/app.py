@@ -6,6 +6,7 @@ from flask_cors import CORS
 from datetime import timedelta, datetime, timezone
 import os
 from bson import ObjectId
+from codex_review import review_api
 
 app = Flask(__name__)
 CORS(app, resources={r"/api/*": {"origins": ["http://localhost:3000", "http://localhost:5173", "http://localhost:5174"]}})
@@ -20,6 +21,7 @@ app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(hours=24)
 
 mongo = PyMongo(app)
 jwt = JWTManager(app)
+app.register_blueprint(review_api)
 
 @app.route('/api/auth/health', methods=['GET'])
 def health():

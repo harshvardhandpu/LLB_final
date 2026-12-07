@@ -38,6 +38,20 @@ after the services respond to readiness checks. Scanned PDFs require a text laye
 | Auth service (Flask) | 5001 | http://localhost:5001/api/auth/health |
 | MongoDB | 27017 | – |
 
+## Optional Codex review
+
+The upload uses the local analysis pipeline. After the results load, choose your
+perspective under **Review before signing** and click **Review with Codex**.
+The button sends the extracted contract text to OpenAI. Each returned finding
+must quote text found in the contract to be shown and supports **Show in contract**.
+
+For a private local demo, install and sign in to the Codex CLI on the machine
+running the app, then start the services with `LLB_CODEX_REVIEW=1 ./run-all.sh`.
+On Windows, set `$env:LLB_CODEX_REVIEW = '1'` before running `.\run-all.ps1`.
+Restart any running auth service after changing this setting. The button is
+disabled by default. `LLB_CODEX_BIN` can point to a specific Codex installation.
+Use this mode on a trusted local server since requests use the host's Codex account.
+
 ## 🧪 Running the tests
 
 ```bash

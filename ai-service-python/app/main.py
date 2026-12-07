@@ -738,6 +738,13 @@ def generate_clause_risk(section_text, heading, clause_type, context, spans):
         )
 
     if clause_type in ['dispute resolution', 'governing law']:
+        if (
+            clause_type == 'dispute resolution'
+            and re.search(r'\beither party may propose mediation\b', combined)
+            and re.search(r'\b(?:written )?consent (?:from|of) both parties\b', combined)
+            and not re.search(r'\b(?:arbitration|exclusive|courts?)\b', combined)
+        ):
+            return None
         return build_risk(
             'legal_risk',
             'medium',
@@ -1177,6 +1184,24 @@ def analyze_risks(text):
                 'Look for exclusive rights, sole discretion, unilateral termination, or benefits reserved only for the other party.',
                 'The other party may have stronger contractual control'
             ))
+
+        if context == 'tenant':
+            access = risk_evidence(
+                spans,
+                r"\blandlord\s+(?:may|can|has the right to)\s+(?:enter|access)\b.{0,80}"
+                r"\bat any time\b.{0,65}\bwithout\s+(?:advance\s+|prior\s+|written\s+)*notice\b",
+                r"\b(?:only|solely)\s+(?:in|during|for)\s+(?:an?\s+)?emergenc",
+            )
+            if access:
+                risks.append(build_risk(
+                    'restriction_risk', 'high', heading[:100],
+                    'Ask for prior notice and tenant consent for routine visits, with a defined exception for emergencies.',
+                    trim_words(access, 220),
+                    'The landlord can enter the home at any time without advance notice.',
+                    'The tenant could have routine visits without warning while at home or away.',
+                    'Check who can enter, the reasons for entry, required notice, and emergency exceptions.',
+                    'Landlord entry without notice affects tenant privacy'
+                ))
 
         confidentiality_signal = (
             infer_clause_type_from_heading(heading) == 'confidentiality'

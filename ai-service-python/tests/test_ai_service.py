@@ -428,3 +428,30 @@ def test_obligation_evidence_preserves_amount_and_due_date_across_pdf_line_break
     assert obligation['action'].startswith('2.1 The Studio')
     assert 'Rs. 18,000 seven days' in obligation['source_excerpt']
     assert obligation['due_or_trigger'] == 'seven days before the workshop begins'
+
+
+@pytest.mark.parametrize(('access_text', 'expected'), [
+    ('The Landlord may enter the home at any time without advance notice or the Tenant\'s permission.', True),
+    ('The Landlord may enter only in an emergency, at any time without notice to the Tenant.', False),
+    ('The Landlord may not enter the home at any time without advance notice to the Tenant.', False),
+])
+def test_tenant_privacy_warning_requires_broad_affirmative_access(access_text, expected):
+    text = f'RENTAL AGREEMENT\n\n1. PROPERTY ACCESS\n1.1 {access_text}'
+    risks = [
+        risk for risk in main.analyze_risks(text)
+        if risk['risk_title'] == 'Landlord entry without notice affects tenant privacy'
+    ]
+    assert bool(risks) == expected
+    if expected:
+        assert risks[0]['clause'] == f'1.1 {access_text}'
+
+
+def test_mutual_optional_mediation_does_not_raise_dispute_risk():
+    text = (
+        'RENTAL AGREEMENT\n\n7. DISPUTE RESOLUTION\n'
+        '7.1 Either party may propose mediation in Pune. '
+        'A settlement requires written consent from both parties.'
+    )
+    titles = {risk['risk_title'] for risk in main.analyze_risks(text)}
+    assert 'Dispute handling terms may be difficult for the signer' not in titles
+    assert 'No clear dispute resolution safeguard was found' not in titles

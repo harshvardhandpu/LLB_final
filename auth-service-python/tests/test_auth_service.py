@@ -111,3 +111,73 @@ def test_save_analysis_requires_body(client):
     resp = client.post("/api/analyses", data="x", content_type="text/plain",
                        headers={"Authorization": f"Bearer {token}"})
     assert resp.status_code == 400
+
+
+def test_codex_status_and_review_are_off_by_default(client, monkeypatch):
+    from codex_review import review_api
+    monkeypatch.delenv('LLB_CODEX_REVIEW', raising=False)
+    url = review_api.url_prefix
+    assert client.get(url + '/status').status_code == 401
+    assert client.post(url).status_code == 401
+    headers = {'Authorization': 'Bearer ' + register(client).json['token']}
+    assert client.get(url + '/status', headers=headers).json == {'available': False}
+    assert client.post(url, headers=headers, json={'text': 'private text', 'consent': True}).status_code == 503
+
+
+def test_codex_runs_only_after_opt_in_and_uses_selected_signer_role(client, monkeypatch):
+    import codex_review
+
+    calls = []
+    monkeypatch.setattr(codex_review, 'codex_executable', lambda: '/usr/bin/codex')
+    monkeypatch.setattr(codex_review, 'review_contract', lambda *args: calls.append(args) or [])
+    token = register(client).json['token']
+    headers = {'Authorization': f'Bearer {token}'}
+    url = codex_review.review_api.url_prefix
+    text = 'The Landlord may enter the apartment without notice.'
+
+    assert client.get(url + '/status', headers=headers).json['available']
+    assert client.post(url, headers=headers, json={'text': text, 'role': 'tenant'}).status_code == 400
+    assert client.post(url, headers=headers, json={'text': 'a' * 65001, 'consent': True}).status_code == 413
+    assert calls == []
+
+    response = client.post(url, headers=headers, json={'text': text, 'role': 'tenant', 'consent': True})
+    assert response.status_code == 200
+    assert response.json == {'provider': 'codex', 'findings': []}
+    assert calls == [('/usr/bin/codex', text, 'tenant')]
+
+
+def test_codex_rejects_unsupported_quotes_and_preserves_exact_pdf_wording():
+    import pytest
+    from codex_review import ReviewError, grounded_findings
+
+    document = '6.1 The Landlord may enter without\nadvance notice.'
+    finding = {
+        'title': 'Entry without notice',
+        'priority': 'high',
+        'excerpt': 'The Landlord may enter without advance notice.',
+        'why_it_matters': 'The tenant cannot plan for routine visits.',
+        'ask_before_signing': 'Can ordinary visits require written notice?',
+    }
+    unsupported = {**finding, 'excerpt': 'The Landlord may change the locks immediately.'}
+    assert grounded_findings({'findings': [unsupported, finding, finding]}, document) == [finding]
+    with pytest.raises(ReviewError, match='without verifiable'):
+        grounded_findings({'findings': [unsupported]}, document)
+
+
+def test_codex_provider_failure_is_explicit_and_releases_review_slot(client, monkeypatch):
+    import codex_review
+
+    monkeypatch.setattr(codex_review, 'codex_executable', lambda: '/usr/bin/codex')
+
+    def unavailable(*_args):
+        raise codex_review.ReviewError('Codex took too long to respond. Your local analysis is still available.')
+
+    monkeypatch.setattr(codex_review, 'review_contract', unavailable)
+    headers = {'Authorization': 'Bearer ' + register(client).json['token']}
+    url = codex_review.review_api.url_prefix
+    body = {'text': 'The landlord may enter without notice.', 'consent': True}
+    failed = client.post(url, headers=headers, json=body)
+    assert failed.status_code == 502
+    assert 'local analysis is still available' in failed.json['error']
+    monkeypatch.setattr(codex_review, 'review_contract', lambda *_args: [])
+    assert client.post(url, headers=headers, json=body).status_code == 200
