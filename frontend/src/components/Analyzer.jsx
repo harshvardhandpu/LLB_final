@@ -1,4 +1,6 @@
 import { useState, useRef } from 'react';
+import SourceEvidence, { SourceButton } from './SourceEvidence.jsx';
+import { findSourceMatches } from '../sourceEvidence.js';
 
 const API_URL = '/api';
 
@@ -8,7 +10,13 @@ function Analyzer({ user, token, onLogout }) {
   const [error, setError] = useState('');
   const [results, setResults] = useState(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(null);
+  const [evidence, setEvidence] = useState(null);
   const fileInputRef = useRef(null);
+  const source = results?.originalText;
+
+  const openEvidence = ({ label, excerpt }) => {
+    setEvidence({ label, matches: findSourceMatches(source, excerpt) });
+  };
 
   const formatFileSize = (bytes) => {
     if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
@@ -50,6 +58,7 @@ function Analyzer({ user, token, onLogout }) {
     setLoading(true);
     setError('');
     setResults(null);
+    setEvidence(null);
     setElapsedSeconds(null);
     const startedAt = Date.now();
 
@@ -106,6 +115,7 @@ function Analyzer({ user, token, onLogout }) {
   const resetUI = () => {
     setFile(null);
     setResults(null);
+    setEvidence(null);
     setError('');
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
@@ -375,9 +385,10 @@ function Analyzer({ user, token, onLogout }) {
                         <h3>{risk.risk_title}</h3>
                         <p><strong>Why it's risky:</strong> {risk.why_this_is_risky}</p>
                         <p><strong>Recommendation:</strong> {risk.recommendation}</p>
-                        <div style={{ background: 'rgba(0,0,0,0.2)', padding: '10px', borderRadius: '6px', fontSize: '0.9rem', fontStyle: 'italic', borderLeft: '3px solid var(--danger)' }}>
-                          "{risk.clause}"
-                        </div>
+                        {risk.clause && risk.clause !== 'Missing' && (
+                          <div className="source-quote source-quote-risk">“{risk.clause}”</div>
+                        )}
+                        <SourceButton label={risk.risk_title} excerpt={risk.clause} source={source} onOpen={openEvidence} />
                       </div>
                     ))}
                   </div>
@@ -393,14 +404,13 @@ function Analyzer({ user, token, onLogout }) {
                         <div>
                           <span className="clause-type">{formatLabel(clause.type)}</span>
                           {clause.is_risky && (
-                            <span className="risk-severity risk-severity-high" style={{ marginLeft: '10px' }}>Risky</span>
+                            <span className="risk-severity risk-severity-medium" style={{ marginLeft: '10px' }}>Review</span>
                           )}
                         </div>
                         <p><strong>Section:</strong> {clause.section}</p>
                         <p style={{ color: 'var(--text-muted)' }}>{clause.explanation}</p>
-                        <div style={{ background: 'rgba(0,0,0,0.2)', padding: '10px', borderRadius: '6px', fontSize: '0.9rem', fontFamily: 'var(--font-mono, monospace)', borderLeft: '3px solid var(--primary-soft)' }}>
-                          "{clause.text}"
-                        </div>
+                        <div className="source-quote">“{clause.text}”</div>
+                        <SourceButton label={clause.section} excerpt={clause.text} source={source} onOpen={openEvidence} />
                       </div>
                     ))}
                   </div>
@@ -419,6 +429,7 @@ function Analyzer({ user, token, onLogout }) {
                         </div>
                         <p>{ob.action}</p>
                         <p style={{ color: 'var(--text-muted)' }}><strong>When:</strong> {ob.due_or_trigger} · <strong>Section:</strong> {ob.section}</p>
+                        <SourceButton label={ob.section} excerpt={ob.source_excerpt} source={source} onOpen={openEvidence} />
                       </div>
                     ))}
                   </div>
@@ -459,6 +470,15 @@ function Analyzer({ user, token, onLogout }) {
                 <button className="btn btn-primary" onClick={downloadReport}>Download Report</button>
                 <button className="btn btn-secondary" onClick={resetUI}>Analyze Another</button>
               </div>
+              {evidence && (
+                <SourceEvidence
+                  source={source}
+                  fileName={results.fileName}
+                  label={evidence.label}
+                  matches={evidence.matches}
+                  onClose={() => setEvidence(null)}
+                />
+              )}
             </section>
           )}
         </main>

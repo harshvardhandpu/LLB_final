@@ -3,7 +3,7 @@
 #   ./run-tests.sh            -> all suites
 #   ./run-tests.sh python     -> only the Python suites (AI + auth)
 #   ./run-tests.sh backend    -> only the Spring Boot (JUnit) suite
-#   ./run-tests.sh frontend   -> only frontend lint + build
+#   ./run-tests.sh frontend   -> only frontend tests, lint and build
 
 set -uo pipefail
 
@@ -28,8 +28,8 @@ run_backend() {
 }
 
 run_frontend() {
-    echo "=== Frontend lint + build ==="
-    (cd "$PROJECT_ROOT/frontend" && { [[ -d node_modules ]] || npm ci; } && npm run lint && npm run build) || FAILED+=("frontend")
+    echo "=== Frontend tests, lint and build ==="
+    (cd "$PROJECT_ROOT/frontend" && { [[ -d node_modules ]] || npm ci; } && npm test && npm run lint && npm run build) || FAILED+=("frontend")
 }
 
 case "$ONLY" in

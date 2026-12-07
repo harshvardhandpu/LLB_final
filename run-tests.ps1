@@ -2,7 +2,7 @@
 #   .\run-tests.ps1                 -> all suites
 #   .\run-tests.ps1 -Only python    -> AI + auth service tests
 #   .\run-tests.ps1 -Only backend   -> Spring Boot JUnit tests
-#   .\run-tests.ps1 -Only frontend  -> frontend lint + build
+#   .\run-tests.ps1 -Only frontend  -> frontend tests, lint and build
 param([string]$Only = "all")
 
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -30,9 +30,11 @@ function Run-Backend {
 }
 
 function Run-Frontend {
-    Write-Host "=== Frontend lint + build ==="
+    Write-Host "=== Frontend tests, lint and build ==="
     Push-Location "$Root\frontend"
     if (!(Test-Path "node_modules")) { npm ci }
+    npm test
+    if ($LASTEXITCODE -ne 0) { $script:Failed += "frontend-tests" }
     npm run lint
     if ($LASTEXITCODE -ne 0) { $script:Failed += "frontend-lint" }
     npm run build

@@ -44,7 +44,7 @@ after the services respond to readiness checks. Scanned PDFs require a text laye
 ./run-tests.sh            # Linux/macOS: all suites
 ./run-tests.sh python     # AI + auth service tests only (~5 s, no MongoDB or models needed)
 ./run-tests.sh backend    # Spring Boot JUnit tests (needs Maven)
-./run-tests.sh frontend   # ESLint + production build
+./run-tests.sh frontend   # source matching tests, ESLint and production build
 ```
 On Windows: `.\run-tests.ps1` (or `.\run-tests.ps1 -Only python`).
 
@@ -62,6 +62,7 @@ They do **not** test the quality of the AI model output (summaries / zero-shot l
 - **Document Summarization**: Generate concise TL;DR summaries
 - **Legal Simplification**: Convert complex legal jargon to plain English
 - **Risk Analysis**: Detect high penalties, one-sided clauses, missing termination clauses
+- **Show in contract**: Open a risk, clause or obligation to see its highlighted wording in the extracted document. Repeated wording is shown as separate matches.
 - **Pros & Cons Analysis**: Highlight favorable and unfavorable terms
 - **Indian Legal Context**: Optimized for Indian legal documents and terminology
 
