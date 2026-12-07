@@ -368,3 +368,51 @@ def test_overview_grammar(employment):
     resp = main.app.test_client().post("/analyze", json={"text": employment}).get_json()
     assert resp["analysis_overview"]["signer_context"] == "employee"
     assert resp["plain_language_guide"]["what_this_is"].startswith("This appears to be an employment agreement")
+
+
+@pytest.mark.parametrize(
+    ('section', 'body', 'warning'),
+    [
+        ('PENALTIES', 'No handling penalty of Rs. 400 will apply.', 'Penalty or damages clause may become costly for the signer'),
+        ('PENALTIES', 'The venue waives the cancellation penalty of rs. 1,500 for agreed rescheduling.', 'Penalty or damages clause may become costly for the signer'),
+        ('PAYMENT TERMS', 'The customer shall pay INR 3,600 for setup.\n1.2 No security deposit is required.', 'Deposit or advance payment may be hard to recover'),
+        ('LIABILITY', "Unlimited liability is excluded. Each party's total liability is capped at INR 20,000.", 'Liability or indemnity exposure may be broad'),
+        ('FACILITY RULES', 'The Landlord does not have the exclusive right to set access rules. The Tenant must also approve changes.', 'The other party may have stronger contractual control'),
+        ('CONFIDENTIALITY', 'The obligation is not perpetual. It ends two years after signing.', 'The signer may be locked into a long-running obligation'),
+        ('INDEMNIFICATION', 'The Employer shall indemnify the Employee against authorized-work claims.', 'Liability or indemnity exposure may be broad'),
+    ],
+)
+def test_express_exceptions_do_not_trigger_risk_warning(section, body, warning):
+    agreement = f'SYNTHETIC AGREEMENT\n\n1. {section}\n1.1 {body}'
+    titles = {risk['risk_title'] for risk in main.analyze_risks(agreement)}
+    assert warning not in titles
+    if section == 'PAYMENT TERMS':
+        assert 'Deposit recovery may be uncertain' not in titles
+    if section == 'LIABILITY':
+        assert 'Liability may be unlimited or too broad' not in titles
+    if section == 'INDEMNIFICATION':
+        assert 'Indemnity may shift legal and financial burden to the signer' not in titles
+
+
+def test_waiving_one_penalty_does_not_hide_the_other():
+    text = (
+        'SERVICE AGREEMENT\n\n1. PENALTIES\n'
+        '1.1 There is no setup penalty of INR 300; however, the contractor shall pay a penalty of INR 950 for late delivery.'
+    )
+    risk = next(risk for risk in main.analyze_risks(text) if risk['risk_title'] == 'Penalty or damages clause may become costly for the signer')
+    assert 'INR 950' in risk['clause']
+    assert 'INR 300' not in risk['clause']
+
+
+def test_office_notice_is_not_termination_notice():
+    text = (
+        'SERVICE AGREEMENT\n\n1. TERMINATION\n'
+        '1.1 Either party may terminate the agreement on review.\n'
+        '1.2 An office notice describes opening times.'
+    )
+    assert 'Notice procedure is unclear or missing' in {risk['risk_title'] for risk in main.analyze_risks(text)}
+
+
+def test_monetary_entities_recognize_inr_and_reject_identifier_suffixes():
+    entities = main.extract_entities('The ledger ID is PRs1000. The fee is INR 1,250.75 and the deposit is Rs. 800.')
+    assert entities['amounts'] == ['INR 1,250.75', 'Rs. 800']

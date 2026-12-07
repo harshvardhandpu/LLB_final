@@ -521,24 +521,28 @@ def trim_words(text, limit):
     cut = text[:limit].rsplit(' ', 1)[0].rstrip(' ,.;:-')
     return cut + '…'
 
-def focus_excerpt(section_text, pattern=None, limit=220):
-    """Quote the numbered sub-clause containing the evidence when available."""
+def clause_units(section_text):
     text = section_text.strip()
     first_line, separator, body = text.partition('\n')
     if separator and is_section_heading(first_line.strip()):
         text = body
 
     # Start a unit only at a line's subsection number. Decimals are part of the text.
-    units = [
+    return [
         normalize_whitespace(unit)
         for unit in re.split(r'(?m)(?=^[ \t]*\d+(?:\.\d+)+[.)]?[ \t]+)', text)
         if unit.strip()
     ]
+
+
+def focus_excerpt(section_text, pattern=None, limit=220):
+    """Quote the numbered sub-clause containing the evidence when available."""
+    units = clause_units(section_text)
     if pattern:
         for unit in units:
             if re.search(pattern, unit, re.IGNORECASE):
                 return trim_words(unit, limit)
-    return trim_words(units[0] if units else text, limit)
+    return trim_words(units[0] if units else section_text, limit)
 
 def build_risk(
     risk_type,
@@ -565,21 +569,69 @@ def build_risk(
         'what_user_should_check': what_user_should_check
     }
 
-def contains_money_reference(text):
-    return bool(re.search(r'(?:Rs\.?|₹|\$)\s*[\d,]+', text or '', re.IGNORECASE))
+MONEY_REFERENCE = r'(?:\b(?:Rs\.?|INR)|₹|\$)\s*\d[\d,]*(?:\.\d+)?'
+PENALTY_TERM = r'(?:penalt(?:y|ies)|fines?|damages)'
+DEPOSIT_TERM = r'(?:deposit|advance (?:payment|amount|sum|money))'
+UNCAPPED_LIABILITY = r'\b(?:unlimited liability|all losses whatsoever|liab(?:le|ility).{0,60}?without limitation)\b'
+CONTROL_TERM = r'(?:sole discretion|exclusive rights?|(?:sole and exclusive|sole|exclusive) benefit|sole remedy)'
+LONG_DURATION = r'(?:indefinite(?:ly)?|perpetual(?:ly)?|forever)'
+PENALTY_EXCLUDED = (
+    rf'\b(?:no|without)\b.{{0,26}}\b{PENALTY_TERM}\b'
+    rf'|\bwaiv(?:e|es)\b.{{0,34}}\b{PENALTY_TERM}\b'
+    rf'|\b{PENALTY_TERM}\b.{{0,65}}\b(?:waived|cancelled|canceled|does not apply|is not payable|will not apply)\b'
+)
+DEPOSIT_EXCLUDED = (
+    rf'\b(?:no|without)\b.{{0,18}}\b{DEPOSIT_TERM}\b'
+    rf'|\b{DEPOSIT_TERM}\b.{{0,50}}\b(?:waived|not required|not payable|need not be paid)\b'
+)
+UNCAPPED_EXCLUDED = (
+    r'\b(?:no|excludes?)\b.{0,28}\bunlimited liability\b'
+    r'|\bunlimited liability\b.{0,34}\b(?:excluded|disclaimed|does not apply|is not permitted)\b'
+)
+CONTROL_EXCLUDED = (
+    rf'\b(?:no|neither party has|does not have|shall not have)\b.{{0,25}}\b{CONTROL_TERM}\b'
+    rf'|\b{CONTROL_TERM}\b.{{0,32}}\b(?:is denied|is excluded|is not granted)\b'
+)
+DURATION_EXCLUDED = rf'\b(?:not|never)\s+{LONG_DURATION}\b|\bno\b.{{0,12}}\b{LONG_DURATION}\b'
 
-def mentions_other_party_control(text, other_party_label):
-    signals = [
-        'sole discretion',
-        'exclusive right',
-        'sole and exclusive benefit',
-        'sole benefit',
-        'exclusive benefit',
-        'sole remedy',
-        f'only the {other_party_label}'
+
+def contains_money_reference(text):
+    return bool(re.search(MONEY_REFERENCE, text or '', re.IGNORECASE))
+
+
+def risk_source_spans(section_text):
+    # Keep negation and the term it qualifies together, without joining terms
+    # across numbered subclauses or unrelated sentences.
+    return [
+        span.strip()
+        for unit in clause_units(section_text)
+        for sentence in SENTENCE_SPLIT.split(unit)
+        for span in re.split(r';\s*|(?:,\s*|\s+)\b(?:but|however)\b\s*', sentence, flags=re.IGNORECASE)
+        if span.strip()
     ]
-    lower_text = (text or '').lower()
-    return any(signal in lower_text for signal in signals)
+
+
+def risk_evidence(spans, pattern, exclusion=None):
+    return next((
+        span for span in spans
+        if re.search(pattern, span, re.IGNORECASE)
+        and (exclusion is None or not re.search(exclusion, span, re.IGNORECASE))
+    ), None)
+
+
+def deposit_evidence(spans):
+    return risk_evidence(spans, rf'(?=.*\b{DEPOSIT_TERM}\b)(?=.*{MONEY_REFERENCE})', DEPOSIT_EXCLUDED)
+
+
+def indemnity_evidence(spans, context):
+    # A promise made by the counterparty to protect the signer is not exposure
+    # for the signer. Use this exclusion only when both roles are explicit.
+    exclusion = None
+    if context != 'signer':
+        other_party = other_party_label_for_context(context)
+        signer = user_label_for_context(context)
+        exclusion = rf'\b{other_party}\s+(?:shall|must|will|agrees to)\s+(?:indemnify|hold harmless)\s+(?:the\s+)?{signer}\b'
+    return risk_evidence(spans, r'\b(?:indemnif\w+|hold harmless)\b', exclusion)
 
 CLAUSE_EXCERPT_PATTERNS = {
     'payment terms': PAYMENT_TERMS_PATTERN,
@@ -592,7 +644,7 @@ CLAUSE_EXCERPT_PATTERNS = {
     'penalty': r'\b(penalty|fine|liquidated)',
 }
 
-def generate_clause_risk(section_text, heading, clause_type, context):
+def generate_clause_risk(section_text, heading, clause_type, context, spans):
     user_label = user_label_for_context(context)
     other_party_label = other_party_label_for_context(context)
     combined = normalize_whitespace(f"{heading} {section_text}").lower()
@@ -600,13 +652,14 @@ def generate_clause_risk(section_text, heading, clause_type, context):
     clause_excerpt = focus_excerpt(section_text, CLAUSE_EXCERPT_PATTERNS.get(clause_type), 220)
 
     if clause_type == 'payment terms':
-        if re.search(r'\bdeposit\b', combined) and contains_money_reference(combined):
+        deposit = deposit_evidence(spans)
+        if deposit:
             return build_risk(
                 'financial_lock_in_risk',
                 'medium',
                 affected_clause,
                 'Check when the deposit must be returned, what deductions are allowed, and whether the refund timeline is clearly written.',
-                focus_excerpt(section_text, r'\bdeposit\b', 220),
+                trim_words(deposit, 220),
                 f"This clause may require the {user_label} to pay money upfront and wait for the other party to return it later.",
                 f"The {user_label} may face cash flow pressure or have difficulty recovering the deposit if deductions are broad or unclear.",
                 'Look for refund conditions, deduction rights, timelines, and proof required for recovery.',
@@ -651,6 +704,14 @@ def generate_clause_risk(section_text, heading, clause_type, context):
         )
 
     if clause_type in ['liability', 'indemnification']:
+        if clause_type == 'indemnification' and not indemnity_evidence(spans, context):
+            return None
+        if (
+            clause_type == 'liability'
+            and not risk_evidence(spans, UNCAPPED_LIABILITY, UNCAPPED_EXCLUDED)
+            and risk_evidence(spans, rf"\b(?:each|either) party['’]s (?:total |aggregate )?liability\s+is capped at\s+{MONEY_REFERENCE}")
+        ):
+            return None
         return build_risk(
             'legal_risk',
             'high',
@@ -730,15 +791,7 @@ def extract_entities(text):
         entities['dates'].extend(dates)
     
     # Extract amounts (basic pattern)
-    amount_patterns = [
-        r'Rs\.?\s*[\d,]+(?:\.\d{2})?',
-        r'₹\s*[\d,]+(?:\.\d{2})?',
-        r'\$\s*[\d,]+(?:\.\d{2})?'
-    ]
-    
-    for pattern in amount_patterns:
-        amounts = re.findall(pattern, text)
-        entities['amounts'].extend(amounts)
+    entities['amounts'] = [normalize_whitespace(amount) for amount in re.findall(MONEY_REFERENCE, text, re.IGNORECASE)]
     
     # Extract parties using multiple common legal formats
     party_patterns = [
@@ -789,7 +842,7 @@ def classify_clauses(text):
     return clauses
 
 # split on sentence ends, but not after abbreviations common in Indian contracts
-SENTENCE_SPLIT = re.compile(r'(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bRs\.)(?<!\bNo\.)(?<!\bSt\.)(?<!Mrs\.)(?<!Ltd\.)(?<=[.!?])\s+')
+SENTENCE_SPLIT = re.compile(r'(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bRs\.)(?<!\bNo\.)(?<!\bSt\.)(?<!Mrs\.)(?<!Ltd\.)(?<=[.!?])\s+', re.IGNORECASE)
 
 SUMMARY_SUBCLAUSE = re.compile(r'^\d+(?:\.\d+)+[.)]?[ \t]+(?=[A-Z])', re.MULTILINE)
 SUMMARY_CURRENCY = r'(?:[₹$£€¥]|\b(?:rs|inr|usd|eur|gbp|jpy|rupees?|dollars?|pounds?|euros?)\b\.?)'
@@ -1050,31 +1103,41 @@ def analyze_risks(text):
         for heading, section_text in section_map
     )
     has_notice = any(
-        re.search(r'\bnotice\b', f"{heading} {section_text}", re.IGNORECASE)
+        re.search(r'\bnotice\b', span, re.IGNORECASE)
+        and (
+            has_termination_language(span)
+            or re.search(r'\b(?:termination notice|notice of termination)\b', span, re.IGNORECASE)
+            or (
+                infer_clause_type_from_heading(heading) == 'termination'
+                and re.search(r'\b(?:written notice|notice period)\b', span, re.IGNORECASE)
+            )
+        )
         for heading, section_text in section_map
+        for span in risk_source_spans(section_text)
     )
 
     for heading, section_text in section_map:
         normalized_section = normalize_whitespace(section_text)
         combined = f"{heading} {normalized_section}".lower()
+        spans = risk_source_spans(section_text)
         clause_type = infer_clause_type_from_heading(heading)
         if not clause_type:
             detected = detect_clause_type(normalized_section, heading)
             clause_type = detected['type'] if detected else None
 
         if clause_type:
-            mapped_risk = generate_clause_risk(section_text, heading, clause_type, context)
+            mapped_risk = generate_clause_risk(section_text, heading, clause_type, context, spans)
             if mapped_risk:
                 risks.append(mapped_risk)
 
-        penalty_match = re.search(r'(?:penalty|fine|damages?).{0,80}?(?:Rs\.?|₹)\s*[\d,]+', combined, re.IGNORECASE)
-        if penalty_match:
+        penalty = risk_evidence(spans, rf'\b{PENALTY_TERM}\b.{{0,80}}?{MONEY_REFERENCE}', PENALTY_EXCLUDED)
+        if penalty:
             risks.append(build_risk(
                 'financial_risk',
                 'high',
-                penalty_match.group(0)[:100],
+                heading[:100],
                 'Check the penalty trigger, grace period, cap, and whether the amount could be challenged as excessive or unfair in practice.',
-                focus_excerpt(section_text, re.escape(penalty_match.group(0)[:40])),
+                trim_words(penalty, 220),
                 'This clause can increase the signer\'s payment burden through a penalty, fine, or damages amount.',
                 'Even a short delay or breach could become expensive for the signer, especially if the amount keeps increasing.',
                 'Verify whether the penalty is proportional, whether it applies automatically, and whether Indian-law reasonableness concerns may arise.',
@@ -1084,32 +1147,31 @@ def analyze_risks(text):
         already_flagged_deposit = any(
             r['risk_category'] == 'financial_lock_in_risk' and r['affected_clause'] == heading[:100] for r in risks
         )
-        if (not already_flagged_deposit
-                and re.search(r'\b(?:deposit|advance (?:payment|amount|sum|money))\b', combined, re.IGNORECASE)
-                and contains_money_reference(combined)):
+        deposit = deposit_evidence(spans)
+        if deposit and not already_flagged_deposit:
             risks.append(build_risk(
                 'financial_lock_in_risk',
                 'medium',
                 heading[:100],
                 'Check refund conditions, deductions, supporting records, and whether there is a firm deadline for return of the money.',
-                focus_excerpt(section_text, r'\bdeposit'),
+                trim_words(deposit, 220),
                 'This clause may lock up the signer\'s money as a deposit, security amount, or advance payment.',
                 'The signer may struggle to recover the money if the other party has broad deduction rights or the refund process is vague.',
                 'Look for refund timing, deduction grounds, inspection rights, and proof requirements.',
                 'Deposit recovery may be uncertain'
             ))
 
-        if (
-            mentions_other_party_control(combined, other_party_label_for_context(context))
-            or ('termination' in combined and 'only' in combined and 'notice' in combined)
-        ):
-            other_party = other_party_label_for_context(context)
+        other_party = other_party_label_for_context(context)
+        exclusive_control = risk_evidence(
+            spans, rf'\b(?:{CONTROL_TERM}|only the {other_party})\b', CONTROL_EXCLUDED
+        )
+        if exclusive_control:
             risks.append(build_risk(
                 'one_sided_risk',
                 'medium',
                 heading[:100],
                 'Check whether the same rights, remedies, and decision-making powers are available to both sides.',
-                focus_excerpt(section_text, r'\b(sole|exclusive|only)\b'),
+                trim_words(exclusive_control, 220),
                 f'This clause appears to give the {other_party} more control than the signer.',
                 'If a dispute or breach occurs, the signer may have fewer rights, remedies, or negotiation options.',
                 'Look for exclusive rights, sole discretion, unilateral termination, or benefits reserved only for the other party.',
@@ -1140,13 +1202,14 @@ def analyze_risks(text):
                 'Strict confidentiality or use restrictions may limit the signer'
             ))
 
-        if re.search(r'\b(indefinite|perpetual|forever)\b', combined, re.IGNORECASE):
+        duration = risk_evidence(spans, rf'\b{LONG_DURATION}\b', DURATION_EXCLUDED)
+        if duration:
             risks.append(build_risk(
                 'restriction_risk',
                 'medium',
                 heading[:100],
                 'Check whether the obligation has a clear end date or review mechanism.',
-                focus_excerpt(section_text, r'\b(indefinite|perpetual|forever)\b'),
+                trim_words(duration, 220),
                 'This clause creates an obligation that may continue indefinitely or for an unusually long time.',
                 'The signer may remain bound long after the main commercial purpose has ended.',
                 'Ask whether the duration can be limited, renewed expressly, or tied to a clear event.',
@@ -1166,26 +1229,28 @@ def analyze_risks(text):
                 'Unclear wording may later be used against the signer'
             ))
 
-        if re.search(r'\b(unlimited liability|without limitation|all losses whatsoever)\b', combined, re.IGNORECASE):
+        uncapped = risk_evidence(spans, UNCAPPED_LIABILITY, UNCAPPED_EXCLUDED)
+        if uncapped:
             risks.append(build_risk(
                 'legal_risk',
                 'high',
                 heading[:100],
                 'Check whether liability is capped to a realistic amount and whether indirect or remote losses are excluded.',
-                focus_excerpt(section_text, r'\b(unlimited liability|without limitation|all losses whatsoever)\b'),
+                trim_words(uncapped, 220),
                 'This clause may expose the signer to very broad liability.',
                 'The signer could face claims larger than the contract value or beyond what was reasonably expected.',
                 'Look for liability caps, exclusions, and whether the clause is one-sided.',
                 'Liability may be unlimited or too broad'
             ))
 
-        if re.search(r'\b(indemnif\w+|hold harmless)\b', combined, re.IGNORECASE) and not re.search(r'\bneither party\b|\bboth parties\b', combined, re.IGNORECASE):
+        indemnity = indemnity_evidence(spans, context)
+        if indemnity and not re.search(r'\bneither party\b|\bboth parties\b', combined, re.IGNORECASE):
             risks.append(build_risk(
                 'legal_risk',
                 'high',
                 heading[:100],
                 'Check whether the indemnity is mutual, limited to direct losses, and tied to clear trigger events.',
-                focus_excerpt(section_text, r'\b(indemnif\w+|hold harmless)\b'),
+                trim_words(indemnity, 220),
                 'This clause may require the signer to protect the other party against claims or losses.',
                 'The signer may have to pay legal costs, damages, or third-party claims even where responsibility is disputed.',
                 'Look for who indemnifies whom, what losses are covered, and whether there is a monetary cap.',
