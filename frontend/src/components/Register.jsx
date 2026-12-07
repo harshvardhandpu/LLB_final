@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import axios from 'axios';
 
-const AUTH_URL = 'http://localhost:5001/api/auth';
+const AUTH_URL = '/api/auth';
 
 function Register({ onLogin }) {
   const [formData, setFormData] = useState({ username: '', email: '', password: '' });

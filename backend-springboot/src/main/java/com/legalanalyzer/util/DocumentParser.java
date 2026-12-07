@@ -3,6 +3,7 @@ package com.legalanalyzer.util;
 import org.apache.pdfbox.Loader;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.text.PDFTextStripper;
+import org.apache.poi.ooxml.POIXMLException;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.apache.poi.xwpf.usermodel.XWPFParagraph;
 import org.springframework.stereotype.Component;
@@ -10,6 +11,8 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.stream.Collectors;
 
 /**
@@ -21,17 +24,37 @@ public class DocumentParser {
     /**
      * Extract text from uploaded file (PDF or DOCX)
      */
-    public String extractText(MultipartFile file) throws IOException {
+    public String extractText(MultipartFile file) throws InvalidDocumentException {
         String fileName = file.getOriginalFilename();
-        
-        if (fileName != null && fileName.toLowerCase().endsWith(".pdf")) {
-            return extractTextFromPDF(file.getInputStream());
-        } else if (fileName != null && fileName.toLowerCase().endsWith(".docx")) {
-            return extractTextFromDOCX(file.getInputStream());
-        } else if (fileName != null && fileName.toLowerCase().endsWith(".txt")) {
-            return new String(file.getBytes(), java.nio.charset.StandardCharsets.UTF_8);
-        } else {
-            throw new IllegalArgumentException("Unsupported file format. Please upload PDF, DOCX or TXT files.");
+        String lowerName = fileName == null ? "" : fileName.toLowerCase(Locale.ROOT);
+        boolean isPdf = lowerName.endsWith(".pdf");
+        String text;
+        try (InputStream input = file.getInputStream()) {
+            if (isPdf) {
+                text = extractTextFromPDF(input);
+            } else if (lowerName.endsWith(".docx")) {
+                text = extractTextFromDOCX(input);
+            } else if (lowerName.endsWith(".txt")) {
+                text = new String(input.readAllBytes(), StandardCharsets.UTF_8);
+            } else {
+                throw new IllegalArgumentException("Unsupported file format. Please upload PDF, DOCX or TXT files.");
+            }
+        } catch (IOException | IllegalArgumentException | POIXMLException exception) {
+            throw new InvalidDocumentException("The file could not be read. Upload a valid PDF, DOCX or TXT file.",
+                    exception);
+        }
+        if (text.isBlank()) {
+            String message = isPdf
+                    ? "This PDF has no readable text. Upload a text-based PDF, DOCX or TXT file."
+                    : "This document has no readable text.";
+            throw new InvalidDocumentException(message, null);
+        }
+        return text;
+    }
+
+    public static class InvalidDocumentException extends IOException {
+        public InvalidDocumentException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 

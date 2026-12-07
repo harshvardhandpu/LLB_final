@@ -1,8 +1,8 @@
 import { useState, useRef } from 'react';
 
-const API_URL = 'http://localhost:8080/api';
+const API_URL = '/api';
 
-function Analyzer({ user, onLogout }) {
+function Analyzer({ user, token, onLogout }) {
   const [file, setFile] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -46,8 +46,10 @@ function Analyzer({ user, onLogout }) {
       return;
     }
 
+    const authHeaders = { Authorization: `Bearer ${token}` };
     setLoading(true);
     setError('');
+    setResults(null);
     setElapsedSeconds(null);
     const startedAt = Date.now();
 
@@ -57,14 +59,17 @@ function Analyzer({ user, onLogout }) {
       
       const response = await fetch(`${API_URL}/documents/analyze`, {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('token')}`
-        },
+        headers: authHeaders,
         body: formData
       });
+
+      if (response.status === 401) {
+        onLogout();
+        return;
+      }
       
       if (!response.ok) {
-        const err = await response.json();
+        const err = await response.json().catch(() => ({}));
         throw new Error(err.error || 'Analysis failed');
       }
       
@@ -77,18 +82,18 @@ function Analyzer({ user, onLogout }) {
       setElapsedSeconds((Date.now() - startedAt) / 1000);
       setResults(data);
 
-      // Save to MongoDB via auth-service
       try {
-        await fetch('http://localhost:5001/api/analyses', {
+        const saved = await fetch(`${API_URL}/analyses`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${localStorage.getItem('token')}`
+            ...authHeaders
           },
           body: JSON.stringify(data)
         });
-      } catch (saveErr) {
-        console.error("Failed to save analysis to history:", saveErr);
+        if (!saved.ok) setError('Analysis completed, but could not be saved to history.');
+      } catch {
+        setError('Analysis completed, but could not be saved to history.');
       }
 
     } catch (err) {
@@ -103,6 +108,11 @@ function Analyzer({ user, onLogout }) {
     setResults(null);
     setError('');
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const goToUpload = () => {
+    if (results || error) resetUI();
+    document.getElementById('document-workspace')?.scrollIntoView({ behavior: 'smooth' });
   };
 
   const downloadReport = () => {
@@ -132,7 +142,7 @@ function Analyzer({ user, onLogout }) {
             <p className="subtitle">Welcome back, <strong>{user?.username}</strong>. LexiCore is ready to transform your complex contracts into structured, actionable insights.</p>
 
             <div className="hero-actions">
-              <button className="btn btn-primary" onClick={() => document.getElementById('uploadSection').scrollIntoView({behavior: 'smooth'})}>Analyze Document</button>
+              <button className="btn btn-primary" onClick={goToUpload} disabled={loading}>Analyze Document</button>
               <div className="hero-trust">
                 <span className="trust-dot"></span>
                 Enterprise-grade document intelligence suite
@@ -182,7 +192,7 @@ function Analyzer({ user, onLogout }) {
           </aside>
         </header>
 
-        <main className="main-content">
+        <main className="main-content" id="document-workspace">
           <section className="process-strip" aria-label="How it works">
             <div className="process-step">
               <span className="step-index">01</span>
@@ -266,9 +276,9 @@ function Analyzer({ user, onLogout }) {
             <section className="error-section" role="alert">
               <div className="error-message">
                 <p className="section-kicker">Something went wrong</p>
-                <h2>We could not analyze that document</h2>
+                <h2>{results ? 'History could not be updated' : 'We could not analyze that document'}</h2>
                 <p>{error}</p>
-                <button className="btn btn-secondary" onClick={resetUI}>Try Again</button>
+                {!results && <button className="btn btn-secondary" onClick={resetUI}>Try Again</button>}
               </div>
             </section>
           )}
@@ -389,7 +399,7 @@ function Analyzer({ user, onLogout }) {
                         <p><strong>Section:</strong> {clause.section}</p>
                         <p style={{ color: 'var(--text-muted)' }}>{clause.explanation}</p>
                         <div style={{ background: 'rgba(0,0,0,0.2)', padding: '10px', borderRadius: '6px', fontSize: '0.9rem', fontFamily: 'var(--font-mono, monospace)', borderLeft: '3px solid var(--primary-soft)' }}>
-                          "{clause.text}..."
+                          "{clause.text}"
                         </div>
                       </div>
                     ))}

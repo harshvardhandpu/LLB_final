@@ -8,6 +8,7 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+os.environ.setdefault("JWT_SECRET_KEY", "test-only-signing-secret-with-at-least-32-bytes")
 import app as auth_app  # noqa: E402
 
 
@@ -71,6 +72,13 @@ def test_bad_json_is_400_not_500(client):
     assert resp.status_code == 400
 
 
+@pytest.mark.parametrize("body", [["alice"], {"username": 123, "email": "alice@example.com", "password": "secret123"},
+                                  {"username": "alice", "email": "alice@example.com", "password": ["secret123"]}])
+def test_auth_rejects_wrong_json_shapes(client, body):
+    assert client.post("/api/auth/register", json=body).status_code == 400
+    assert client.post("/api/auth/login", json=body).status_code == 400
+
+
 def test_short_password_rejected(client):
     assert register(client, password="123").status_code == 400
 
@@ -81,15 +89,21 @@ def test_me_requires_token(client):
 
 def test_save_and_list_analyses(client):
     token = register(client).get_json()["token"]
+    other_user = register(client, "bob", "bob@example.com").get_json()
     headers = {"Authorization": f"Bearer {token}"}
-    saved = client.post("/api/analyses", json={"fileName": "lease.txt", "document_length": 1234}, headers=headers)
+    saved = client.post("/api/analyses", json={"fileName": "lease.txt", "document_length": 1234,
+                                              "user_id": other_user["user"]["id"]}, headers=headers)
     assert saved.status_code == 201
     listed = client.get("/api/analyses", headers=headers).get_json()["analyses"]
     assert len(listed) == 1 and listed[0]["file_name"] == "lease.txt"
 
-    # another user cannot see it
-    other = register(client, "bob", "bob@example.com").get_json()["token"]
-    assert client.get("/api/analyses", headers={"Authorization": f"Bearer {other}"}).get_json()["analyses"] == []
+    other_headers = {"Authorization": f"Bearer {other_user['token']}"}
+    assert client.get("/api/analyses", headers=other_headers).get_json()["analyses"] == []
+
+
+def test_analysis_history_requires_token(client):
+    assert client.get("/api/analyses").status_code == 401
+    assert client.post("/api/analyses", json={"fileName": "lease.txt"}).status_code == 401
 
 
 def test_save_analysis_requires_body(client):
