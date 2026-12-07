@@ -1,52 +1,49 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import Login from './components/Login';
 import Register from './components/Register';
 import Analyzer from './components/Analyzer';
 
 function App() {
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [user, setUser] = useState(null);
-
-  useEffect(() => {
-    // Check if token exists in localStorage
-    const token = localStorage.getItem('token');
-    const storedUser = localStorage.getItem('user');
-    
-    if (token && storedUser) {
-      setIsAuthenticated(true);
-      setUser(JSON.parse(storedUser));
+  // Restore a previous session from localStorage on first render
+  const [session, setSession] = useState(() => {
+    try {
+      const token = localStorage.getItem('token');
+      const storedUser = localStorage.getItem('user');
+      const user = storedUser ? JSON.parse(storedUser) : null;
+      return token && user ? { token, user } : null;
+    } catch {
+      return null;
     }
-  }, []);
-
+  });
   const handleLogin = (userData, token) => {
     localStorage.setItem('token', token);
     localStorage.setItem('user', JSON.stringify(userData));
-    setIsAuthenticated(true);
-    setUser(userData);
+    setSession({ token, user: userData });
   };
 
   const handleLogout = () => {
-    localStorage.removeItem('token');
-    localStorage.removeItem('user');
-    setIsAuthenticated(false);
-    setUser(null);
+    if (localStorage.getItem('token') === session?.token) {
+      localStorage.removeItem('token');
+      localStorage.removeItem('user');
+    }
+    setSession(null);
   };
 
   return (
     <BrowserRouter>
       <Routes>
-        <Route 
-          path="/login" 
-          element={!isAuthenticated ? <Login onLogin={handleLogin} /> : <Navigate to="/" />} 
+        <Route
+          path="/login"
+          element={session ? <Navigate to="/" /> : <Login onLogin={handleLogin} />}
         />
-        <Route 
-          path="/register" 
-          element={!isAuthenticated ? <Register onLogin={handleLogin} /> : <Navigate to="/" />} 
+        <Route
+          path="/register"
+          element={session ? <Navigate to="/" /> : <Register onLogin={handleLogin} />}
         />
-        <Route 
-          path="/" 
-          element={isAuthenticated ? <Analyzer user={user} onLogout={handleLogout} /> : <Navigate to="/login" />} 
+        <Route
+          path="/"
+          element={session ? <Analyzer {...session} onLogout={handleLogout} /> : <Navigate to="/login" />}
         />
       </Routes>
     </BrowserRouter>

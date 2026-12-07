@@ -3,13 +3,12 @@ Legal Document Analyzer - AI Service
 Python Flask microservice for NLP-based legal document analysis
 """
 
+import functools
 import json
 import logging
 import os
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-from transformers import pipeline
-import torch
 import re
 from datetime import datetime
 
@@ -36,14 +35,30 @@ CLAUSE_TYPES = [
 
 CLAUSE_KEYWORDS = {
     'liability': ['liable', 'liability', 'damages', 'loss', 'consequential', 'indirect'],
-    'termination': ['termination', 'terminate', 'terminated', 'expiry', 'expire', 'notice period', 'vacate'],
     'penalty': ['penalty', 'fine', 'damages', 'late payment', 'forfeit', 'liquidated'],
     'indemnification': ['indemnify', 'indemnification', 'hold harmless'],
     'confidentiality': ['confidential', 'confidentiality', 'non-disclosure', 'secret', 'proprietary information', 'disclose'],
     'dispute resolution': ['arbitration', 'dispute', 'conciliation', 'settled amicably', 'courts'],
-    'payment terms': ['payment', 'rent', 'salary', 'deposit', 'fee', 'consideration', 'installment'],
     'governing law': ['governing law', 'jurisdiction', 'indian contract act', 'bns', 'laws of india']
 }
+
+PAYMENT_KEYWORD_PATTERNS = (
+    r'pay(?:s|ing|able|ments?)?|paid',
+    r'rents?',
+    r'salar(?:y|ies)|wages?|remuneration|compensation',
+    r'deposits?',
+    r'fees?|charges?',
+    r'instal{1,2}ments?',
+    r'purchase price|amounts? due|reimburse(?:d|ments?)?',
+)
+PAYMENT_TERMS_PATTERN = r'\b(?:' + '|'.join(PAYMENT_KEYWORD_PATTERNS) + r')\b'
+TERMINATION_RIGHTS_PATTERN = (
+    r'\b(?:(?:may|can|shall|must|will)(?: not)?|cannot) (?:be )?terminate(?:d)?\b'
+    r'|\b(?:right|option|entitled) to terminate\b'
+    r'|\bterminates? (?:automatically|if|on|upon)\b'
+    r'|\bsubject to termination (?:if|for|on|upon)\b'
+    r'|\b(?:may|can|shall|will) (?:end|cancel) (?:the|this) (?:agreement|contract|employment|lease)\b'
+)
 
 SECTION_HEADING_HINTS = {
     'termination': ['termination', 'expiry', 'end of term'],
@@ -137,31 +152,48 @@ OBLIGATION_PATTERNS = [
     r'\bshall pay\b'
 ]
 
-def initialize_models():
-    """Initialize all NLP models on startup"""
-    global nlp_models
-    try:
-        logger.info("Loading NLP models...")
-        
-        # Summarization pipeline
-        nlp_models['summarizer'] = pipeline(
-            "summarization",
-            model="sshleifer/distilbart-cnn-12-6",
-            device=0 if torch.cuda.is_available() else -1
-        )
-        
-        # Zero-shot classification for clause types
-        nlp_models['zero_shot_classifier'] = pipeline(
-            "zero-shot-classification",
-            model="valhalla/distilbart-mnli-12-3",
-            device=0 if torch.cuda.is_available() else -1
-        )
+MODEL_SPECS = {
+    # Defaults are the models named in the project synopsis (better quality for legal text).
+    # On a slow / low-RAM machine you can switch to the smaller distilled models:
+    #   SUMMARIZER_MODEL=sshleifer/distilbart-cnn-12-6 CLASSIFIER_MODEL=valhalla/distilbart-mnli-12-3
+    'summarizer': ('summarization', os.environ.get('SUMMARIZER_MODEL', 'facebook/bart-large-cnn')),
+    'zero_shot_classifier': ('zero-shot-classification', os.environ.get('CLASSIFIER_MODEL', 'facebook/bart-large-mnli')),
+}
+model_load_errors = {}
 
-        logger.info("Models loaded successfully")
-        return True
-    except Exception as e:
-        logger.error(f"Error loading models: {str(e)}")
+def initialize_models():
+    """Load each NLP model independently. A model that fails to load is recorded
+    in model_load_errors and the service falls back to rule-based logic for it."""
+    try:
+        from transformers import pipeline
+        import torch
+    except Exception as error:
+        model_load_errors.update(dict.fromkeys(MODEL_SPECS, str(error)[:300]))
+        logger.error("Could not import the AI runtime. Using rule-based analysis: %s", error)
         return False
+
+    device = 0 if torch.cuda.is_available() else -1
+    for key, (task, model_name) in MODEL_SPECS.items():
+        try:
+            logger.info(f"Loading {model_name} ...")
+            model_pipeline = pipeline(task, model=model_name, device=device)
+            max_positions = getattr(model_pipeline.model.config, "max_position_embeddings", None)
+            if max_positions and model_pipeline.tokenizer.model_max_length > max_positions:
+                model_pipeline.tokenizer.model_max_length = max_positions
+            nlp_models[key] = model_pipeline
+            model_load_errors.pop(key, None)
+        except Exception as e:
+            model_load_errors[key] = str(e)[:300]
+            logger.error(f"Could not load {model_name}: {e}. Falling back to rule-based {key}.")
+    logger.info(f"Models loaded: {sorted(nlp_models)}; missing: {sorted(model_load_errors)}")
+    return not model_load_errors
+
+def analysis_mode():
+    if all(key in nlp_models for key in MODEL_SPECS):
+        return 'ai_models'
+    if nlp_models:
+        return 'partial_ai_models'
+    return 'rule_based_fallback'
 
 def chunk_text(text, max_chunk_length=1024):
     """Split text into chunks for processing"""
@@ -184,6 +216,31 @@ def chunk_text(text, max_chunk_length=1024):
 
 def normalize_whitespace(text):
     return re.sub(r'\s+', ' ', text or '').strip()
+
+def is_numbered_title(line):
+    """True for short numbered titles like '6. TERMINATION' or '2) Rent and Deposits'.
+
+    Numbered sentences such as '6.1 This Agreement may be terminated by ...' are
+    clause *bodies*, not headings, and must stay inside their parent section.
+    """
+    match = re.match(r'^(\d+(?:\.\d+)*)[\).\s-]+([A-Za-z].*)$', line)
+    if not match:
+        return False
+    number, title = match.group(1), match.group(2).strip()
+    if title.endswith(':'):
+        return False  # lead-in to a list, e.g. '9.2 After Probation:'
+    if '.' in number and not title.isupper():
+        return False  # sub-clauses like '3.2 ...' stay inside their parent section
+    words = title.split()
+    if len(words) > 8 or len(title) > 80:
+        return False
+    if title.isupper():
+        return True
+    # Title-case style heading without sentence punctuation
+    return not title.endswith(('.', ';', ',')) and not re.search(r'\b(shall|will|must|may)\b', title, re.IGNORECASE)
+
+def is_section_heading(line):
+    return is_numbered_title(line) or (line.isupper() and 3 <= len(line.split()) <= 8)
 
 def split_into_legal_sections(text):
     """Split legal text into section-like blocks using headings and numbering."""
@@ -208,10 +265,7 @@ def split_into_legal_sections(text):
                 current_lines.append('')
             continue
 
-        is_numbered_heading = bool(re.match(r'^\d+(?:\.\d+)*[\).\s-]+[A-Za-z]', raw_line))
-        is_upper_heading = raw_line.isupper() and 3 <= len(raw_line.split()) <= 8
-
-        if is_numbered_heading or is_upper_heading:
+        if is_section_heading(raw_line):
             flush()
             current_heading = raw_line
             current_lines = [raw_line]
@@ -228,13 +282,26 @@ def split_into_legal_sections(text):
 def infer_clause_type_from_heading(heading):
     heading_lower = heading.lower()
     for clause_type, hints in SECTION_HEADING_HINTS.items():
-        if any(hint in heading_lower for hint in hints):
+        if any(re.search(r'\b' + re.escape(hint) + r'\b', heading_lower) for hint in hints):
             return clause_type
     return None
 
+def has_word(text_lower, keyword):
+    """Keyword must start at a word boundary: 'rent' matches 'rent'/'rental' but
+    not 'current'; 'fee' matches 'fees' but not 'coffee'."""
+    return re.search(r'\b' + re.escape(keyword), text_lower) is not None
+
 def keyword_score(text, clause_type):
     text_lower = text.lower()
-    return sum(1 for keyword in CLAUSE_KEYWORDS.get(clause_type, []) if keyword in text_lower)
+    if clause_type == 'payment terms':
+        return sum(
+            1 for pattern in PAYMENT_KEYWORD_PATTERNS
+            if re.search(r'\b(?:' + pattern + r')\b', text_lower)
+        )
+    if clause_type == 'termination':
+        # An explicit exit right or restriction is stronger than an isolated term.
+        return 2 if has_termination_language(text) else 0
+    return sum(1 for keyword in CLAUSE_KEYWORDS.get(clause_type, []) if has_word(text_lower, keyword))
 
 def section_definition_density(text):
     lower_text = text.lower()
@@ -261,6 +328,32 @@ def score_clause_candidates(text):
         for clause_type in CLAUSE_TYPES
     }
 
+@functools.lru_cache(maxsize=1024)
+def _zero_shot_cached(snippet):
+    result = nlp_models['zero_shot_classifier'](snippet, CLAUSE_TYPES, multi_label=False)
+    return tuple(result['labels']), tuple(float(x) for x in result['scores'])
+
+def zero_shot(snippet):
+    """Zero-shot classification with a cache: the same section is classified by
+    clause detection, simplification and risk analysis, so without the cache the
+    (slow) model ran up to three times on identical text."""
+    labels, scores = _zero_shot_cached(snippet)
+    return {'labels': list(labels), 'scores': list(scores)}
+
+def keyword_clause_fallback(section_text):
+    """Used only when the zero-shot model is not available."""
+    scores = score_clause_candidates(section_text)
+    best_type, best_hits = max(scores.items(), key=lambda item: item[1])
+    if best_hits < 2:
+        return None
+    return {
+        'type': best_type,
+        'confidence': min(0.5 + 0.05 * best_hits, 0.7),
+        'severity_level': 'medium',
+        'explanation': f"Detected {best_type} clause from contract wording (AI classifier not loaded)",
+        'is_risky': best_type in ['liability', 'penalty', 'termination']
+    }
+
 def detect_clause_type(section_text, heading):
     """Use heading hints first, then zero-shot classification with a rejection threshold."""
     heading_label = infer_clause_type_from_heading(heading)
@@ -273,12 +366,11 @@ def detect_clause_type(section_text, heading):
             'is_risky': heading_label in ['liability', 'penalty', 'termination']
         }
 
+    if 'zero_shot_classifier' not in nlp_models:
+        return keyword_clause_fallback(section_text)
+
     try:
-        result = nlp_models['zero_shot_classifier'](
-            section_text[:700],
-            CLAUSE_TYPES,
-            multi_label=False
-        )
+        result = zero_shot(section_text[:700])
 
         top_label = result['labels'][0]
         top_score = float(result['scores'][0])
@@ -288,6 +380,9 @@ def detect_clause_type(section_text, heading):
         keyword_hits = candidate_scores.get(top_label, 0)
         boosted_score = top_score + (0.04 * min(keyword_hits, 2))
         min_threshold = CLAUSE_THRESHOLDS.get(top_label, CLAUSE_THRESHOLDS['default'])
+
+        if top_label in {'payment terms', 'termination'} and keyword_hits == 0:
+            return None
 
         if keyword_hits == 0 and boosted_score < (min_threshold + 0.04):
             return None
@@ -314,18 +409,7 @@ def detect_clause_type(section_text, heading):
         return None
 
 def has_termination_language(text):
-    termination_patterns = [
-        r'\btermination\b',
-        r'\bterminate(?:d|s|ion)?\b',
-        r'\bexpiry\b',
-        r'\bexpire(?:s|d)?\b',
-        r'\bnotice period\b',
-        r'\bwritten notice\b',
-        r'\bcease\b',
-        r'\bvacate\b'
-    ]
-    text_lower = text.lower()
-    return any(re.search(pattern, text_lower) for pattern in termination_patterns)
+    return re.search(TERMINATION_RIGHTS_PATTERN, normalize_whitespace(text), re.IGNORECASE) is not None
 
 def extract_locations(text):
     locations = []
@@ -353,15 +437,22 @@ def deduplicate_preserve_order(items):
             result.append(normalized)
     return result
 
+CONTEXT_SIGNALS = {
+    'tenant': ['tenant', 'landlord', 'lessee', 'lessor', 'lease', 'rent', 'premises'],
+    'employee': ['employee', 'employer', 'employment', 'salary', 'probation'],
+    'buyer': ['buyer', 'seller', 'purchaser', 'purchase price'],
+}
+
 def detect_document_context(text):
+    """Whole-word counts, so 'rent' does not match 'current'/'different'
+    and 'lease' does not match 'release'."""
     lower_text = (text or '').lower()
-    if any(token in lower_text for token in ['tenant', 'landlord', 'lease', 'rent']):
-        return 'tenant'
-    if any(token in lower_text for token in ['employee', 'employer', 'employment']):
-        return 'employee'
-    if any(token in lower_text for token in ['buyer', 'seller', 'purchase']):
-        return 'buyer'
-    return 'signer'
+    scores = {
+        context: sum(len(re.findall(r'\b' + re.escape(word) + r's?\b', lower_text)) for word in words)
+        for context, words in CONTEXT_SIGNALS.items()
+    }
+    best, best_score = max(scores.items(), key=lambda item: item[1])
+    return best if best_score > 0 else 'signer'
 
 def user_label_for_context(context):
     return {
@@ -391,7 +482,7 @@ def detect_document_type(text):
 
     scored = []
     for label, keywords in document_signals.items():
-        score = sum(1 for keyword in keywords if keyword in lower_text)
+        score = sum(1 for keyword in keywords if has_word(lower_text, keyword))
         scored.append((score, label))
 
     scored.sort(reverse=True)
@@ -422,6 +513,37 @@ def compute_analysis_confidence(text, clauses, risks, entities):
         return {'label': 'medium', 'score': 0.74}
     return {'label': 'low', 'score': 0.58}
 
+def trim_words(text, limit):
+    """Shorten text to at most `limit` characters without cutting a word in half."""
+    text = normalize_whitespace(text)
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(' ', 1)[0].rstrip(' ,.;:-')
+    return cut + '…'
+
+def clause_units(section_text):
+    text = section_text.strip()
+    first_line, separator, body = text.partition('\n')
+    if separator and is_section_heading(first_line.strip()):
+        text = body
+
+    # Start a unit only at a line's subsection number. Decimals are part of the text.
+    return [
+        normalize_whitespace(unit)
+        for unit in re.split(r'(?m)(?=^[ \t]*\d+(?:\.\d+)+[.)]?[ \t]+)', text)
+        if unit.strip()
+    ]
+
+
+def focus_excerpt(section_text, pattern=None, limit=220):
+    """Quote the numbered sub-clause containing the evidence when available."""
+    units = clause_units(section_text)
+    if pattern:
+        for unit in units:
+            if re.search(pattern, unit, re.IGNORECASE):
+                return trim_words(unit, limit)
+    return trim_words(units[0] if units else section_text, limit)
+
 def build_risk(
     risk_type,
     severity_level,
@@ -447,41 +569,113 @@ def build_risk(
         'what_user_should_check': what_user_should_check
     }
 
+MONEY_REFERENCE = r'(?:\b(?:Rs\.?|INR)|₹|\$)\s*\d[\d,]*(?:\.\d+)?'
+PENALTY_TERM = r'(?:penalt(?:y|ies)|fines?|damages)'
+DEPOSIT_TERM = r'(?:deposit|advance (?:payment|amount|sum|money))'
+UNCAPPED_LIABILITY = r'\b(?:unlimited liability|all losses whatsoever|liab(?:le|ility).{0,60}?without limitation)\b'
+CONTROL_TERM = r'(?:sole discretion|exclusive rights?|(?:sole and exclusive|sole|exclusive) benefit|sole remedy)'
+LONG_DURATION = r'(?:indefinite(?:ly)?|perpetual(?:ly)?|forever)'
+PENALTY_EXCLUDED = (
+    rf'\b(?:no|without)\b.{{0,26}}\b{PENALTY_TERM}\b'
+    rf'|\bwaiv(?:e|es)\b.{{0,34}}\b{PENALTY_TERM}\b'
+    rf'|\b{PENALTY_TERM}\b.{{0,65}}\b(?:waived|cancelled|canceled|does not apply|is not payable|will not apply)\b'
+)
+DEPOSIT_EXCLUDED = (
+    rf'\b(?:no|without)\b.{{0,18}}\b{DEPOSIT_TERM}\b'
+    rf'|\b{DEPOSIT_TERM}\b.{{0,50}}\b(?:waived|not required|not payable|need not be paid)\b'
+)
+UNCAPPED_EXCLUDED = (
+    r'\b(?:no|excludes?)\b.{0,28}\bunlimited liability\b'
+    r'|\bunlimited liability\b.{0,34}\b(?:excluded|disclaimed|does not apply|is not permitted)\b'
+)
+CONTROL_EXCLUDED = (
+    rf'\b(?:no|neither party has|does not have|shall not have)\b.{{0,25}}\b{CONTROL_TERM}\b'
+    rf'|\b{CONTROL_TERM}\b.{{0,32}}\b(?:is denied|is excluded|is not granted)\b'
+)
+DURATION_EXCLUDED = rf'\b(?:not|never)\s+{LONG_DURATION}\b|\bno\b.{{0,12}}\b{LONG_DURATION}\b'
+
+
 def contains_money_reference(text):
-    return bool(re.search(r'(?:Rs\.?|₹|\$)\s*[\d,]+', text or '', re.IGNORECASE))
+    return bool(re.search(MONEY_REFERENCE, text or '', re.IGNORECASE))
 
-def mentions_other_party_control(text, other_party_label):
-    signals = [
-        'sole discretion',
-        'exclusive right',
-        'sole and exclusive benefit',
-        'sole benefit',
-        'exclusive benefit',
-        'sole remedy',
-        f'only the {other_party_label}'
+
+def risk_source_spans(section_text):
+    # Keep negation and the term it qualifies together, without joining terms
+    # across numbered subclauses or unrelated sentences.
+    return [
+        span.strip()
+        for unit in clause_units(section_text)
+        for sentence in SENTENCE_SPLIT.split(unit)
+        for span in re.split(r';\s*|(?:,\s*|\s+)\b(?:but|however)\b\s*', sentence, flags=re.IGNORECASE)
+        if span.strip()
     ]
-    lower_text = (text or '').lower()
-    return any(signal in lower_text for signal in signals)
 
-def generate_clause_risk(section_text, heading, clause_type, context):
+
+def risk_evidence(spans, pattern, exclusion=None):
+    return next((
+        span for span in spans
+        if re.search(pattern, span, re.IGNORECASE)
+        and (exclusion is None or not re.search(exclusion, span, re.IGNORECASE))
+    ), None)
+
+
+def deposit_evidence(spans):
+    return risk_evidence(spans, rf'(?=.*\b{DEPOSIT_TERM}\b)(?=.*{MONEY_REFERENCE})', DEPOSIT_EXCLUDED)
+
+
+def indemnity_evidence(spans, context):
+    # A promise made by the counterparty to protect the signer is not exposure
+    # for the signer. Use this exclusion only when both roles are explicit.
+    exclusion = None
+    if context != 'signer':
+        other_party = other_party_label_for_context(context)
+        signer = user_label_for_context(context)
+        exclusion = rf'\b{other_party}\s+(?:shall|must|will|agrees to)\s+(?:indemnify|hold harmless)\s+(?:the\s+)?{signer}\b'
+    return risk_evidence(spans, r'\b(?:indemnif\w+|hold harmless)\b', exclusion)
+
+CLAUSE_EXCERPT_PATTERNS = {
+    'payment terms': PAYMENT_TERMS_PATTERN,
+    'termination': TERMINATION_RIGHTS_PATTERN,
+    'liability': r'\bliab',
+    'indemnification': r'\bindemn',
+    'confidentiality': r'\bconfidential',
+    'dispute resolution': r'\b(dispute|arbitrat)',
+    'governing law': r'\b(governed|jurisdiction|laws? of)',
+    'penalty': r'\b(penalty|fine|liquidated)',
+}
+
+def generate_clause_risk(section_text, heading, clause_type, context, spans):
     user_label = user_label_for_context(context)
     other_party_label = other_party_label_for_context(context)
-    combined = f"{heading} {section_text}".lower()
+    combined = normalize_whitespace(f"{heading} {section_text}").lower()
     affected_clause = heading[:100] if heading else clause_type
-    clause_excerpt = section_text[:170]
+    clause_excerpt = focus_excerpt(section_text, CLAUSE_EXCERPT_PATTERNS.get(clause_type), 220)
 
     if clause_type == 'payment terms':
-        if re.search(r'\bdeposit\b', combined) and contains_money_reference(combined):
+        deposit = deposit_evidence(spans)
+        if deposit:
             return build_risk(
                 'financial_lock_in_risk',
                 'medium',
                 affected_clause,
                 'Check when the deposit must be returned, what deductions are allowed, and whether the refund timeline is clearly written.',
-                clause_excerpt,
+                trim_words(deposit, 220),
                 f"This clause may require the {user_label} to pay money upfront and wait for the other party to return it later.",
                 f"The {user_label} may face cash flow pressure or have difficulty recovering the deposit if deductions are broad or unclear.",
                 'Look for refund conditions, deduction rights, timelines, and proof required for recovery.',
                 'Deposit or advance payment may be hard to recover'
+            )
+        if context == 'employee' and re.search(r'\b(salary|remuneration|wages?|ctc|be paid)\b', combined):
+            return build_risk(
+                'financial_risk',
+                'medium',
+                affected_clause,
+                'Check the gross vs. take-home amount, which deductions are allowed, when salary is paid, and whether bonuses or benefits are guaranteed or discretionary.',
+                focus_excerpt(section_text, r'\b(salary|remuneration|paid)\b', 220),
+                f"This clause fixes how much the {user_label} is paid and what can be deducted or withheld.",
+                f"Vague deductions, discretionary bonuses or unclear pay dates can reduce what the {user_label} actually receives.",
+                'Confirm the salary breakup, deduction rules, pay date, and which benefits are guaranteed in writing.',
+                'Salary and deduction terms need checking'
             )
         if contains_money_reference(combined):
             return build_risk(
@@ -510,6 +704,14 @@ def generate_clause_risk(section_text, heading, clause_type, context):
         )
 
     if clause_type in ['liability', 'indemnification']:
+        if clause_type == 'indemnification' and not indemnity_evidence(spans, context):
+            return None
+        if (
+            clause_type == 'liability'
+            and not risk_evidence(spans, UNCAPPED_LIABILITY, UNCAPPED_EXCLUDED)
+            and risk_evidence(spans, rf"\b(?:each|either) party['’]s (?:total |aggregate )?liability\s+is capped at\s+{MONEY_REFERENCE}")
+        ):
+            return None
         return build_risk(
             'legal_risk',
             'high',
@@ -536,6 +738,13 @@ def generate_clause_risk(section_text, heading, clause_type, context):
         )
 
     if clause_type in ['dispute resolution', 'governing law']:
+        if (
+            clause_type == 'dispute resolution'
+            and re.search(r'\beither party may propose mediation\b', combined)
+            and re.search(r'\b(?:written )?consent (?:from|of) both parties\b', combined)
+            and not re.search(r'\b(?:arbitration|exclusive|courts?)\b', combined)
+        ):
+            return None
         return build_risk(
             'legal_risk',
             'medium',
@@ -554,6 +763,17 @@ def extract_sections(text):
     """Extract document sections based on common legal structure"""
     sections = split_into_legal_sections(text)
     return {section['heading']: 1 for section in sections}
+
+def remove_party_variants(parties):
+    """Drop a party string that just extends another one (e.g. the same name with a trailing '(Hereinafter...')."""
+    result = []
+    for party in parties:
+        lower = party.lower()
+        if any(lower.startswith(kept.lower()) for kept in result):
+            continue
+        result = [kept for kept in result if not kept.lower().startswith(lower)]
+        result.append(party)
+    return result
 
 def extract_entities(text):
     """Extract key entities from legal document"""
@@ -578,15 +798,7 @@ def extract_entities(text):
         entities['dates'].extend(dates)
     
     # Extract amounts (basic pattern)
-    amount_patterns = [
-        r'Rs\.?\s*[\d,]+(?:\.\d{2})?',
-        r'₹\s*[\d,]+(?:\.\d{2})?',
-        r'\$\s*[\d,]+(?:\.\d{2})?'
-    ]
-    
-    for pattern in amount_patterns:
-        amounts = re.findall(pattern, text)
-        entities['amounts'].extend(amounts)
+    entities['amounts'] = [normalize_whitespace(amount) for amount in re.findall(MONEY_REFERENCE, text, re.IGNORECASE)]
     
     # Extract parties using multiple common legal formats
     party_patterns = [
@@ -604,7 +816,7 @@ def extract_entities(text):
 
     entities['dates'] = deduplicate_preserve_order(entities['dates'])
     entities['amounts'] = deduplicate_preserve_order(entities['amounts'])
-    entities['parties'] = deduplicate_preserve_order(entities['parties'])
+    entities['parties'] = remove_party_variants(deduplicate_preserve_order(entities['parties']))
     entities['locations'] = extract_locations(text)
     entities['sections_found'] = len(split_into_legal_sections(text))
     
@@ -623,9 +835,10 @@ def classify_clauses(text):
 
         detected = detect_clause_type(section_text, section['heading'])
         if detected:
+            clause_type = detected['type']
             clauses.append({
-                'type': detected['type'],
-                'text': section_text[:240],
+                'type': clause_type,
+                'text': focus_excerpt(section['text'], CLAUSE_EXCERPT_PATTERNS.get(clause_type), 240),
                 'section': section['heading'] if section['heading'] else f"Section {index}",
                 'severity_level': detected['severity_level'],
                 'confidence': float(detected['confidence']),
@@ -635,62 +848,174 @@ def classify_clauses(text):
     
     return clauses
 
-def summarize_text(text):
-    """Generate abstractive summary of document"""
-    try:
-        sections = split_into_legal_sections(text)
-        if not sections:
-            return "Unable to summarize empty document"
+# split on sentence ends, but not after abbreviations common in Indian contracts
+SENTENCE_SPLIT = re.compile(r'(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<!\bRs\.)(?<!\bNo\.)(?<!\bSt\.)(?<!Mrs\.)(?<!Ltd\.)(?<=[.!?])\s+', re.IGNORECASE)
 
-        meaningful_sections = [
-            section for section in sections
-            if len(normalize_whitespace(section['text'])) > 80 and not is_definition_heavy(section['text'], section['heading'])
-        ]
-        selected_sections = meaningful_sections[:2]
-        if len(meaningful_sections) > 3:
-            selected_sections.append(meaningful_sections[len(meaningful_sections) // 2])
-        if meaningful_sections:
-            selected_sections.append(meaningful_sections[-1])
+SUMMARY_SUBCLAUSE = re.compile(r'^\d+(?:\.\d+)+[.)]?[ \t]+(?=[A-Z])', re.MULTILINE)
+SUMMARY_CURRENCY = r'(?:[₹$£€¥]|\b(?:rs|inr|usd|eur|gbp|jpy|rupees?|dollars?|pounds?|euros?)\b\.?)'
+SUMMARY_AMOUNT = re.compile(rf'{SUMMARY_CURRENCY}\s*\d|\d[\d,.]*\s*(?:{SUMMARY_CURRENCY}|lakhs?\b|crores?\b)', re.IGNORECASE)
+SUMMARY_PAYMENT = re.compile(r'\b(?:salary|rent|remuneration|compensation|fees?|price|payment|installments?)\b', re.IGNORECASE)
+SUMMARY_DEPOSIT = re.compile(r'\b(?:security deposit|deposit|advance payment)\b', re.IGNORECASE)
+SUMMARY_NOTICE_ACTION = re.compile(r'\b(?:terminat\w*|resign\w*|end (?:the|this) agreement)\b', re.IGNORECASE)
+SUMMARY_QUANTITY = re.compile(
+    rf'\d|%|{SUMMARY_CURRENCY}|\b(?:lakhs?|crores?|percent|millions?|billions?|thousand|hundred)\b',
+    re.IGNORECASE
+)
 
-        if not selected_sections:
-            selected_sections = sections[:3]
 
-        unique_section_texts = []
-        seen_texts = set()
-        for section in selected_sections:
-            normalized = normalize_whitespace(section['text'])
-            if normalized and normalized not in seen_texts:
-                seen_texts.add(normalized)
-                unique_section_texts.append(normalized)
+def summary_section_body(section):
+    body = section['text']
+    heading = section['heading']
+    if body.startswith(heading + '\n'):
+        return body[len(heading) + 1:]
+    return '' if body == heading else body
 
-        chunk_summaries = []
-        for chunk in unique_section_texts[:4]:
-            summary_result = nlp_models['summarizer'](
-                chunk[:1000],
-                max_length=75,
-                min_length=22,
-                do_sample=False
-            )
-            if summary_result:
-                chunk_summaries.append(summary_result[0]['summary_text'])
 
-        if not chunk_summaries:
-            return "No summary available"
+def summary_source_sentences(text):
+    """Keep complete source sentences and the wording within numbered subclauses."""
+    for section in split_into_legal_sections(text):
+        for clause in SUMMARY_SUBCLAUSE.split(summary_section_body(section)):
+            yield from (sentence for sentence in SENTENCE_SPLIT.split(normalize_whitespace(clause)) if sentence)
 
-        if len(chunk_summaries) == 1:
-            return chunk_summaries[0]
 
-        combined = " ".join(chunk_summaries)
-        final_summary = nlp_models['summarizer'](
-            combined[:1200],
-            max_length=95,
-            min_length=32,
-            do_sample=False
+def key_summary_facts(source_sentences):
+    """Select source wording for payment, deposit and exit notice."""
+    amounts = [sentence for sentence in source_sentences if SUMMARY_AMOUNT.search(sentence)]
+    payment = next((
+        sentence for sentence in amounts
+        if SUMMARY_PAYMENT.search(sentence) and not SUMMARY_DEPOSIT.search(sentence)
+    ), amounts[0] if amounts else None)
+    deposit = next((sentence for sentence in amounts if SUMMARY_DEPOSIT.search(sentence)), None)
+    notice = next((
+        sentence for sentence in source_sentences
+        if SUMMARY_NOTICE_ACTION.search(sentence) and has_word(sentence.lower(), 'notice')
+    ), None)
+    return list(dict.fromkeys(sentence for sentence in (payment, deposit, notice) if sentence))
+
+
+def extractive_summary(source_sentences, key_facts, reason, max_sentences=4):
+    picked = list(key_facts)
+    for sentence in source_sentences:
+        if len(picked) >= max_sentences:
+            break
+        if 40 <= len(sentence) <= 300 and sentence.endswith(('.', '!', '?')) and sentence not in picked:
+            picked.append(sentence)
+    if not source_sentences:
+        return "No summary available"
+    if not picked:
+        picked.append(trim_words(source_sentences[0], 300))
+    return f"[Extractive summary - {reason}] " + " ".join(picked)
+
+SUMMARY_PRIORITY = [
+    'payment terms', 'termination', 'penalty', 'liability', 'indemnification',
+    'confidentiality', 'dispute resolution', 'governing law',
+]
+
+def select_summary_input(text, max_chars=3400):
+    """Build one input for the summarizer from the parts of the contract a reader
+    most needs: the opening (parties/date), then payment, termination, liability,
+    confidentiality and dispute sections. BART-Large-CNN reads ~1024 tokens, so
+    this fits in a single pass."""
+    sections = split_into_legal_sections(text)
+    if not sections:
+        return []
+
+    def clean(section, limit):
+        body = normalize_whitespace(SUMMARY_SUBCLAUSE.sub('', summary_section_body(section)))
+        # boilerplate that only costs summarizer tokens
+        body = re.sub(r'\((?:Hereinafter|hereinafter)[^)]*\)', '', body)
+        body = re.sub(r'\(\s*Rupees[^)]*\)', '', body)
+        body = re.sub(r',?\s*aged \d+ years', '', body)
+        body = re.sub(r',?\s*(?:permanent )?resident of [^,()]+(?:,\s*[^,()]+){0,3}?(?=\s+(?:AND|and)\b|\s*$)', '', body)
+        body = normalize_whitespace(body)
+        trimmed = trim_words(body, limit)
+        if trimmed.endswith('…'):
+            # end on a complete sentence so no '…' leaks into the model's input
+            sentences = SENTENCE_SPLIT.split(trimmed[:-1])
+            complete = ' '.join(sentences[:-1]) if len(sentences) > 1 else ''
+            trimmed = complete if len(complete) > limit // 3 else trimmed[:-1].rstrip(' ,;:') + '.'
+        return trimmed
+
+    picked, used = [], set()
+    first = sections[0]
+    if len(normalize_whitespace(first['text'])) > 60:
+        picked.append(clean(first, 260))
+        used.add(0)
+
+    by_type = {}
+    for index, section in enumerate(sections):
+        clause_type = infer_clause_type_from_heading(section['heading'])
+        if clause_type and clause_type not in by_type:
+            by_type[clause_type] = index
+    for clause_type in SUMMARY_PRIORITY:
+        index = by_type.get(clause_type)
+        if index is not None and index not in used:
+            picked.append(clean(sections[index], 600))
+            used.add(index)
+
+    # documents without recognisable headings: fall back to the longest sections
+    if len(picked) < 3:
+        rest = sorted(
+            (i for i in range(len(sections)) if i not in used and not is_definition_heavy(sections[i]['text'], sections[i]['heading'])),
+            key=lambda i: -len(sections[i]['text'])
         )
-        return final_summary[0]['summary_text'] if final_summary else combined[:500]
+        for index in rest[:4]:
+            picked.append(clean(sections[index], 600))
+            used.add(index)
+
+    result, total = [], 0
+    for part in picked:
+        if part and total + len(part) <= max_chars:
+            result.append(part)
+            total += len(part)
+    return result
+
+def verify_summary_facts(summary, source_sentences):
+    """Require source wording for generated sentences with amounts or digits.
+
+    A number appearing elsewhere in the contract cannot support an altered payment,
+    time period or obligation. Exact sentence matching also keeps qualifiers intact.
+    """
+    source = {sentence.casefold(): sentence for sentence in source_sentences}
+    verified = []
+    for sentence in SENTENCE_SPLIT.split(normalize_whitespace(summary)):
+        original = source.get(sentence.casefold())
+        if original:
+            verified.append(original)
+        elif not SUMMARY_QUANTITY.search(sentence):
+            if re.match(r'^[“"\'(]*[A-Z]', sentence) and sentence.endswith(('.', '!', '?')):
+                verified.append(sentence)
+    return verified
+
+
+def summarize_text(text):
+    """Combine an abstractive summary with key facts taken from the document."""
+    parts = select_summary_input(text)
+    if not parts:
+        return "Unable to summarize empty document"
+
+    source_sentences = list(summary_source_sentences(text))
+    key_facts = key_summary_facts(source_sentences)
+    summarizer = nlp_models.get('summarizer')
+    if summarizer is None:
+        return extractive_summary(source_sentences, key_facts, "AI summarizer not loaded")
+
+    try:
+        result = summarizer(
+            " ".join(parts),
+            max_length=150,
+            min_length=50,
+            do_sample=False,
+            truncation=True
+        )
+        summary = verify_summary_facts(result[0]['summary_text'], source_sentences) if result else []
     except Exception as e:
-        logger.error(f"Summarization error: {str(e)}")
-        return f"Summary generation failed: {str(e)}"
+        logger.warning("AI summarization failed: %s", type(e).__name__)
+        return extractive_summary(source_sentences, key_facts, "AI summarizer failed")
+
+    if not summary:
+        return extractive_summary(source_sentences, key_facts, "AI summary could not be verified")
+    return ' '.join(dict.fromkeys(key_facts + summary))
 
 def simplify_text(text):
     """Generate a more readable plain-English explanation."""
@@ -718,22 +1043,26 @@ def simplify_text(text):
         simplified = re.sub(legal_term, plain_term, simplified, flags=re.IGNORECASE)
 
     sections = split_into_legal_sections(simplified)
+    original_sections = split_into_legal_sections(text)
     explanations = []
     seen_clause_types = set()
 
-    for section in sections[:8]:
+    for index, section in enumerate(sections[:8]):
         heading = normalize_whitespace(section['heading'])
         body = normalize_whitespace(section['text'])
         if len(body) < 40:
             continue
 
-        detected = detect_clause_type(body, heading) if len(body) >= 60 else None
+        # classify the original wording (same input as clause detection -> cache hit)
+        original = original_sections[index] if index < len(original_sections) and len(original_sections) == len(sections) else section
+        original_body = normalize_whitespace(original['text'])
+        detected = detect_clause_type(original_body, normalize_whitespace(original['heading'])) if len(body) >= 60 else None
         if detected:
             clause_type = detected['type']
             if clause_type in seen_clause_types and len(explanations) >= 3:
                 continue
             seen_clause_types.add(clause_type)
-            short_body = body[:150].rstrip(' ,.;:')
+            short_body = trim_words(body, 150)
             if clause_type == 'confidentiality':
                 explanation = f"{heading}: This clause explains what information must be kept private and how it may be used or shared."
             elif clause_type == 'termination':
@@ -750,8 +1079,11 @@ def simplify_text(text):
                 explanation = f"{heading}: In simple terms, this part says {short_body}."
             explanations.append(explanation)
         else:
-            short_body = body[:130].rstrip(' ,.;:')
-            explanations.append(f"{heading}: In simple terms, this part says {short_body}.")
+            if heading in ('Preamble', 'Document') or (len(explanations) == 0 and re.search(r'\bbetween\b', body, re.IGNORECASE)):
+                explanations.append(f"{heading}: Introduces the agreement - who the parties are, the date it was made, and what it is about.")
+            else:
+                body_wo_heading = body[len(heading):].strip() if body.startswith(heading) else body
+                explanations.append(f"{heading}: In simple terms, this part says {trim_words(body_wo_heading, 140)}")
 
         if len(explanations) >= 5:
             break
@@ -765,7 +1097,7 @@ def analyze_risks(text):
     """Analyze and identify signer-focused risks in the document."""
     risks = []
     sections = split_into_legal_sections(text)
-    section_map = [(section['heading'], normalize_whitespace(section['text'])) for section in sections]
+    section_map = [(section['heading'], section['text']) for section in sections]
     full_text = '\n'.join(section_text for _, section_text in section_map)
     context = detect_document_context(full_text)
     has_termination = any(
@@ -778,69 +1110,102 @@ def analyze_risks(text):
         for heading, section_text in section_map
     )
     has_notice = any(
-        re.search(r'\bnotice\b', f"{heading} {section_text}", re.IGNORECASE)
+        re.search(r'\bnotice\b', span, re.IGNORECASE)
+        and (
+            has_termination_language(span)
+            or re.search(r'\b(?:termination notice|notice of termination)\b', span, re.IGNORECASE)
+            or (
+                infer_clause_type_from_heading(heading) == 'termination'
+                and re.search(r'\b(?:written notice|notice period)\b', span, re.IGNORECASE)
+            )
+        )
         for heading, section_text in section_map
+        for span in risk_source_spans(section_text)
     )
 
     for heading, section_text in section_map:
-        combined = f"{heading} {section_text}".lower()
+        normalized_section = normalize_whitespace(section_text)
+        combined = f"{heading} {normalized_section}".lower()
+        spans = risk_source_spans(section_text)
         clause_type = infer_clause_type_from_heading(heading)
         if not clause_type:
-            detected = detect_clause_type(section_text, heading)
+            detected = detect_clause_type(normalized_section, heading)
             clause_type = detected['type'] if detected else None
 
         if clause_type:
-            mapped_risk = generate_clause_risk(section_text, heading, clause_type, context)
+            mapped_risk = generate_clause_risk(section_text, heading, clause_type, context, spans)
             if mapped_risk:
                 risks.append(mapped_risk)
 
-        penalty_match = re.search(r'(?:penalty|fine|damages?).{0,80}?(?:Rs\.?|₹)\s*[\d,]+', combined, re.IGNORECASE)
-        if penalty_match:
+        penalty = risk_evidence(spans, rf'\b{PENALTY_TERM}\b.{{0,80}}?{MONEY_REFERENCE}', PENALTY_EXCLUDED)
+        if penalty:
             risks.append(build_risk(
                 'financial_risk',
                 'high',
-                penalty_match.group(0)[:100],
+                heading[:100],
                 'Check the penalty trigger, grace period, cap, and whether the amount could be challenged as excessive or unfair in practice.',
-                section_text[:150],
+                trim_words(penalty, 220),
                 'This clause can increase the signer\'s payment burden through a penalty, fine, or damages amount.',
                 'Even a short delay or breach could become expensive for the signer, especially if the amount keeps increasing.',
                 'Verify whether the penalty is proportional, whether it applies automatically, and whether Indian-law reasonableness concerns may arise.',
                 'Penalty or damages clause may become costly for the signer'
             ))
 
-        if re.search(r'\b(?:deposit|security deposit|advance)\b', combined, re.IGNORECASE) and contains_money_reference(combined):
+        already_flagged_deposit = any(
+            r['risk_category'] == 'financial_lock_in_risk' and r['affected_clause'] == heading[:100] for r in risks
+        )
+        deposit = deposit_evidence(spans)
+        if deposit and not already_flagged_deposit:
             risks.append(build_risk(
                 'financial_lock_in_risk',
                 'medium',
                 heading[:100],
                 'Check refund conditions, deductions, supporting records, and whether there is a firm deadline for return of the money.',
-                section_text[:150],
+                trim_words(deposit, 220),
                 'This clause may lock up the signer\'s money as a deposit, security amount, or advance payment.',
                 'The signer may struggle to recover the money if the other party has broad deduction rights or the refund process is vague.',
                 'Look for refund timing, deduction grounds, inspection rights, and proof requirements.',
                 'Deposit recovery may be uncertain'
             ))
 
-        if (
-            mentions_other_party_control(combined, other_party_label_for_context(context))
-            or ('termination' in combined and 'only' in combined and 'notice' in combined)
-        ):
-            other_party = other_party_label_for_context(context)
+        other_party = other_party_label_for_context(context)
+        exclusive_control = risk_evidence(
+            spans, rf'\b(?:{CONTROL_TERM}|only the {other_party})\b', CONTROL_EXCLUDED
+        )
+        if exclusive_control:
             risks.append(build_risk(
                 'one_sided_risk',
                 'medium',
                 heading[:100],
                 'Check whether the same rights, remedies, and decision-making powers are available to both sides.',
-                section_text[:150],
+                trim_words(exclusive_control, 220),
                 f'This clause appears to give the {other_party} more control than the signer.',
                 'If a dispute or breach occurs, the signer may have fewer rights, remedies, or negotiation options.',
                 'Look for exclusive rights, sole discretion, unilateral termination, or benefits reserved only for the other party.',
                 'The other party may have stronger contractual control'
             ))
 
+        if context == 'tenant':
+            access = risk_evidence(
+                spans,
+                r"\blandlord\s+(?:may|can|has the right to)\s+(?:enter|access)\b.{0,80}"
+                r"\bat any time\b.{0,65}\bwithout\s+(?:advance\s+|prior\s+|written\s+)*notice\b",
+                r"\b(?:only|solely)\s+(?:in|during|for)\s+(?:an?\s+)?emergenc",
+            )
+            if access:
+                risks.append(build_risk(
+                    'restriction_risk', 'high', heading[:100],
+                    'Ask for prior notice and tenant consent for routine visits, with a defined exception for emergencies.',
+                    trim_words(access, 220),
+                    'The landlord can enter the home at any time without advance notice.',
+                    'The tenant could have routine visits without warning while at home or away.',
+                    'Check who can enter, the reasons for entry, required notice, and emergency exceptions.',
+                    'Landlord entry without notice affects tenant privacy'
+                ))
+
         confidentiality_signal = (
             infer_clause_type_from_heading(heading) == 'confidentiality'
-            or keyword_score(section_text, 'confidentiality') >= 2
+            or keyword_score(normalized_section, 'confidentiality') >= 2
         )
         restrictive_match = None
         if confidentiality_signal:
@@ -855,20 +1220,21 @@ def analyze_risks(text):
                 'medium',
                 restrictive_match.group(0)[:100],
                 'Check whether the restrictions are necessary, limited in scope, and supported by practical exceptions.',
-                section_text[:150],
+                focus_excerpt(section_text, pattern),
                 'This clause restricts what the signer can disclose, use, keep, or return.',
                 'The signer may face breach allegations if the restriction is too broad or continues for too long.',
                 'Look for scope, duration, exceptions, and whether return or deletion duties are realistic.',
                 'Strict confidentiality or use restrictions may limit the signer'
             ))
 
-        if re.search(r'\b(indefinite|perpetual|forever)\b', combined, re.IGNORECASE):
+        duration = risk_evidence(spans, rf'\b{LONG_DURATION}\b', DURATION_EXCLUDED)
+        if duration:
             risks.append(build_risk(
                 'restriction_risk',
                 'medium',
                 heading[:100],
                 'Check whether the obligation has a clear end date or review mechanism.',
-                section_text[:150],
+                trim_words(duration, 220),
                 'This clause creates an obligation that may continue indefinitely or for an unusually long time.',
                 'The signer may remain bound long after the main commercial purpose has ended.',
                 'Ask whether the duration can be limited, renewed expressly, or tied to a clear event.',
@@ -881,33 +1247,35 @@ def analyze_risks(text):
                 'low',
                 heading[:100],
                 'Ask for objective standards, timelines, and defined triggers instead of open-ended wording.',
-                section_text[:150],
+                focus_excerpt(section_text, r'\b(reasonable efforts|sole discretion|as deemed necessary|from time to time)\b'),
                 'This clause uses vague or subjective language that can be interpreted in different ways.',
                 'If the contract is enforced later, the signer may face uncertainty about what was actually required.',
                 'Look for undefined standards, discretionary language, and terms that do not explain when or how they apply.',
                 'Unclear wording may later be used against the signer'
             ))
 
-        if re.search(r'\b(unlimited liability|without limitation|all losses whatsoever)\b', combined, re.IGNORECASE):
+        uncapped = risk_evidence(spans, UNCAPPED_LIABILITY, UNCAPPED_EXCLUDED)
+        if uncapped:
             risks.append(build_risk(
                 'legal_risk',
                 'high',
                 heading[:100],
                 'Check whether liability is capped to a realistic amount and whether indirect or remote losses are excluded.',
-                section_text[:150],
+                trim_words(uncapped, 220),
                 'This clause may expose the signer to very broad liability.',
                 'The signer could face claims larger than the contract value or beyond what was reasonably expected.',
                 'Look for liability caps, exclusions, and whether the clause is one-sided.',
                 'Liability may be unlimited or too broad'
             ))
 
-        if re.search(r'\b(indemnif\w+|hold harmless)\b', combined, re.IGNORECASE) and not re.search(r'\bneither party\b|\bboth parties\b', combined, re.IGNORECASE):
+        indemnity = indemnity_evidence(spans, context)
+        if indemnity and not re.search(r'\bneither party\b|\bboth parties\b', combined, re.IGNORECASE):
             risks.append(build_risk(
                 'legal_risk',
                 'high',
                 heading[:100],
                 'Check whether the indemnity is mutual, limited to direct losses, and tied to clear trigger events.',
-                section_text[:150],
+                trim_words(indemnity, 220),
                 'This clause may require the signer to protect the other party against claims or losses.',
                 'The signer may have to pay legal costs, damages, or third-party claims even where responsibility is disputed.',
                 'Look for who indemnifies whom, what losses are covered, and whether there is a monetary cap.',
@@ -920,7 +1288,7 @@ def analyze_risks(text):
                 'medium',
                 heading[:100],
                 'Check whether the selected court city is workable for you and whether it matches the arbitration clause, if any.',
-                section_text[:150],
+                focus_excerpt(section_text, r'\bcourts? of\b'),
                 'This clause chooses a court location for disputes.',
                 'If the location is inconvenient, the signer may spend more time and money enforcing rights or defending a case.',
                 'Look for exclusive jurisdiction wording, venue mismatch, and whether the location was chosen mainly for the other party\'s convenience.',
@@ -1029,7 +1397,9 @@ def analyze_pros_cons(text):
 
 def extract_due_or_trigger(sentence):
     match = re.search(
-        r'\b(within \d+ days?|after \d+ days?|before [^.,;]+|on or before [^.,;]+|upon [^.,;]+|monthly|annually|immediately|at any time|with \d+ days? notice)\b',
+        r'\b((?:\d+|[a-z]+(?:-[a-z]+)?) (?:business |calendar )?days? (?:before|after) [^.,;]+'
+        r'|within \d+ days?|after \d+ days?|before [^.,;]+|on or before [^.,;]+'
+        r'|upon [^.,;]+|monthly|annually|immediately|at any time|with \d+ days? notice)\b',
         sentence,
         re.IGNORECASE
     )
@@ -1064,7 +1434,9 @@ def extract_obligations(text):
     sections = split_into_legal_sections(text)
 
     for section in sections[:18]:
-        sentences = re.split(r'(?<=[.!?])\s+', normalize_whitespace(section['text']))
+        sentences = (
+            sentence for unit in clause_units(section['text']) for sentence in SENTENCE_SPLIT.split(unit)
+        )
         for sentence in sentences:
             if len(sentence) < 35:
                 continue
@@ -1079,11 +1451,11 @@ def extract_obligations(text):
 
             obligations.append({
                 'responsible_party': infer_responsible_party(sentence, context),
-                'action': normalize_whitespace(sentence[:180]),
+                'action': trim_words(sentence, 180),
                 'due_or_trigger': extract_due_or_trigger(sentence),
                 'importance': importance,
                 'section': section['heading'][:100],
-                'source_excerpt': normalize_whitespace(sentence[:220])
+                'source_excerpt': trim_words(sentence, 220)
             })
 
     unique = []
@@ -1145,7 +1517,8 @@ def build_plain_language_guide(summary, risks, obligations, overview):
     role = overview.get('signer_context', 'signer')
     document_type = overview.get('document_type', 'legal agreement')
 
-    what_this_is = f"This appears to be a {document_type.lower()} affecting the {role}. It sets out responsibilities, payment or conduct terms, and the conditions for continuing or ending the relationship."
+    article = 'an' if document_type.lower()[:1] in 'aeiou' else 'a'
+    what_this_is = f"This appears to be {article} {document_type.lower()} affecting the {role}. It sets out responsibilities, payment or conduct terms, and the conditions for continuing or ending the relationship."
     why_it_matters = summary if summary else "The document creates legal and financial obligations that can affect the signer if something goes wrong."
     biggest_watchout = first_risk.get('risk_title') if first_risk else 'No major red flag was automatically detected, but the contract still needs careful review.'
     practical_step = first_obligation.get('action') if first_obligation else 'Review payment, termination, liability, and dispute-related clauses carefully before signing.'
@@ -1184,6 +1557,13 @@ def build_questions_to_ask(risks, obligations, overview):
 
 # ==================== API Endpoints ====================
 
+def get_request_text():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return ''
+    text = data.get('text', '')
+    return text if isinstance(text, str) else ''
+
 @app.route('/health', methods=['GET'])
 def health_check():
     """Health check endpoint"""
@@ -1191,6 +1571,9 @@ def health_check():
         'status': 'healthy',
         'service': 'Legal Document Analyzer AI Service',
         'version': '1.0.0',
+        'analysis_mode': analysis_mode(),
+        'models_loaded': sorted(nlp_models),
+        'model_errors': model_load_errors,
         'timestamp': datetime.now().isoformat()
     })
 
@@ -1198,8 +1581,7 @@ def health_check():
 def analyze():
     """Main analysis endpoint"""
     try:
-        data = request.get_json()
-        text = data.get('text', '')
+        text = get_request_text()
         
         if not text or len(text) < 50:
             return jsonify({'error': 'Invalid or empty text'}), 400
@@ -1228,6 +1610,7 @@ def analyze():
             'obligations': obligations,
             'glossary': glossary,
             'questions_to_ask': questions_to_ask,
+            'analysis_mode': analysis_mode(),
         }
         
         pros, cons = analyze_pros_cons(text)
@@ -1244,8 +1627,7 @@ def analyze():
 def extract_entities_endpoint():
     """Entity extraction endpoint"""
     try:
-        data = request.get_json()
-        text = data.get('text', '')
+        text = get_request_text()
         
         if not text:
             return jsonify({'error': 'Empty text'}), 400
@@ -1261,8 +1643,7 @@ def extract_entities_endpoint():
 def classify_clauses_endpoint():
     """Clause classification endpoint"""
     try:
-        data = request.get_json()
-        text = data.get('text', '')
+        text = get_request_text()
         
         if not text:
             return jsonify({'error': 'Empty text'}), 400
@@ -1278,8 +1659,7 @@ def classify_clauses_endpoint():
 def summarize_endpoint():
     """Summarization endpoint"""
     try:
-        data = request.get_json()
-        text = data.get('text', '')
+        text = get_request_text()
         
         if not text:
             return jsonify({'error': 'Empty text'}), 400
@@ -1295,8 +1675,7 @@ def summarize_endpoint():
 def simplify_endpoint():
     """Text simplification endpoint"""
     try:
-        data = request.get_json()
-        text = data.get('text', '')
+        text = get_request_text()
         
         if not text:
             return jsonify({'error': 'Empty text'}), 400
@@ -1312,8 +1691,7 @@ def simplify_endpoint():
 def risk_analysis_endpoint():
     """Risk analysis endpoint"""
     try:
-        data = request.get_json()
-        text = data.get('text', '')
+        text = get_request_text()
         
         if not text:
             return jsonify({'error': 'Empty text'}), 400
@@ -1379,6 +1757,14 @@ def test():
     return jsonify(result)
 
 if __name__ == '__main__':
-    initialize_models()
-    logger.info("Starting Legal Document Analyzer AI Service on port 5000")
-    app.run(debug=os.environ.get("FLASK_DEBUG") == "1", host='0.0.0.0', port=5000)
+    if os.environ.get('SKIP_MODEL_LOAD') == '1':
+        logger.warning("SKIP_MODEL_LOAD=1: running in rule-based fallback mode without AI models")
+    else:
+        initialize_models()
+    port = int(os.environ.get("AI_PORT", "5000"))
+    logger.info("Starting Legal Document Analyzer AI Service on port %s", port)
+    app.run(
+        debug=os.environ.get("FLASK_DEBUG") == "1",
+        host=os.environ.get("AI_HOST", "127.0.0.1"),
+        port=port,
+    )

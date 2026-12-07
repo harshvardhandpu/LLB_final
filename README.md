@@ -2,14 +2,81 @@
 
 An AI-powered system for analyzing legal documents with a focus on Indian legal context (Bharatiya Nyaya Sanhita, Indian Contract Act, etc.).
 
+## 🚀 Quick start (read this first)
+
+**You need:** Python 3.10+, Java 17+, Maven 3.8+, Node.js 22.12+, MongoDB (local `mongod`, or `docker run -d -p 27017:27017 mongo:7`).
+
+| OS | Start everything | Stop everything |
+|----|------------------|-----------------|
+| Linux / macOS | `./run-all.sh` | `./stop-all.sh` |
+| Windows | `.\run-all.ps1` or `run-all.bat` | `.\stop-all.ps1` or `stop-all.bat` |
+
+Then open http://127.0.0.1:3000, register an account, and upload a PDF, DOCX or TXT file
+(try `sample-documents/rental-agreement.txt`).
+
+The first start downloads two BART-Large models (~3.2 GB total) and needs internet access to `huggingface.co`.
+If the models cannot be loaded, the AI service still starts in a **rule-based fallback mode**:
+`GET http://localhost:5000/health` shows `"analysis_mode": "rule_based_fallback"`, the summary is
+labelled *"Extractive summary - AI summarizer not loaded"*, and the UI shows the mode.
+Set `SKIP_MODEL_LOAD=1` before starting to use rule-based mode. In PowerShell, use
+`$env:SKIP_MODEL_LOAD = '1'; .\run-all.ps1`.
+
+The launchers share a generated JWT signing key stored in the local, Git-ignored
+`.run/jwt-secret`. For manual service launches, set the same `JWT_SECRET_KEY` on both auth
+and Spring. Use a random key of at least 32 bytes.
+
+To run a second checkout on this machine, set distinct `AI_PORT`, `AUTH_PORT`, `BACKEND_PORT`
+and `FRONTEND_PORT` values. Set `MONGO_PORT` and `MONGO_DATABASE` if using a separate
+MongoDB instance or database. The launchers print the frontend URL and analysis mode
+after the services respond to readiness checks. Scanned PDFs require a text layer.
+
+| Service | Port | Health check |
+|---------|------|--------------|
+| Frontend (React/Vite) | 3000 | http://localhost:3000 |
+| Spring Boot API | 8080 | http://localhost:8080/api/documents/health |
+| AI service (Flask) | 5000 | http://localhost:5000/health |
+| Auth service (Flask) | 5001 | http://localhost:5001/api/auth/health |
+| MongoDB | 27017 | – |
+
+## Optional Codex review
+
+The upload uses the local analysis pipeline. After the results load, choose your
+perspective under **Review before signing** and click **Review with Codex**.
+The button sends the extracted contract text to OpenAI. Each returned finding
+must quote text found in the contract to be shown and supports **Show in contract**.
+
+For a private local demo, install and sign in to the Codex CLI on the machine
+running the app, then start the services with `LLB_CODEX_REVIEW=1 ./run-all.sh`.
+On Windows, set `$env:LLB_CODEX_REVIEW = '1'` before running `.\run-all.ps1`.
+Restart any running auth service after changing this setting. The button is
+disabled by default. `LLB_CODEX_BIN` can point to a specific Codex installation.
+Use this mode on a trusted local server since requests use the host's Codex account.
+
+## 🧪 Running the tests
+
+```bash
+./run-tests.sh            # Linux/macOS: all suites
+./run-tests.sh python     # AI + auth service tests only (~5 s, no MongoDB or models needed)
+./run-tests.sh backend    # Spring Boot JUnit tests (needs Maven)
+./run-tests.sh frontend   # source matching tests, ESLint and production build
+```
+On Windows: `.\run-tests.ps1` (or `.\run-tests.ps1 -Only python`).
+
+What the tests cover: section splitting, entity extraction, clause and risk rules, every AI-service
+endpoint and its input validation (`ai-service-python/tests`), the full register/login/JWT/analysis-history
+flow against an in-memory MongoDB (`auth-service-python/tests`), and the upload → parse → AI response
+mapping in the backend with the AI service mocked (`backend-springboot/src/test`).
+They do **not** test the quality of the AI model output (summaries / zero-shot labels).
+
 ## 🎯 Features
 
-- **Document Upload**: Support for PDF and DOCX files (up to 50MB)
+- **Document Upload**: Support for PDF, DOCX and TXT files (up to 50MB)
 - **Information Extraction**: Automatically extract parties, dates, amounts, locations
 - **Clause Classification**: Identify liability, termination, penalties, indemnification, etc.
 - **Document Summarization**: Generate concise TL;DR summaries
 - **Legal Simplification**: Convert complex legal jargon to plain English
 - **Risk Analysis**: Detect high penalties, one-sided clauses, missing termination clauses
+- **Show in contract**: Open a risk, clause or obligation to see its highlighted wording in the extracted document. Repeated wording is shown as separate matches.
 - **Pros & Cons Analysis**: Highlight favorable and unfavorable terms
 - **Indian Legal Context**: Optimized for Indian legal documents and terminology
 
@@ -85,89 +152,18 @@ legal-document-analyzer/
 
 ## 📦 Installation & Setup
 
-### Step 1: Clone or Download the Project
-
 ```bash
-cd c:\Users\Admin\OneDrive\Desktop\LLB\legal-document-analyzer
+git clone https://github.com/harshvardhandpu/LLB_final.git
+cd LLB_final
+./run-all.sh
 ```
 
-### Step 2: Setup Python AI Service
-
-#### 2.1 Create Python Virtual Environment
-
-```bash
-cd ai-service-python
-python -m venv venv
-venv\Scripts\activate  # On Windows
-```
-
-#### 2.2 Install Python Dependencies
-
-```bash
-pip install -r requirements.txt
-```
-
-**Note**: This may take 5-10 minutes as it downloads transformer models (~4GB). First run will download models automatically.
-
-#### 2.3 Run AI Service
-
-```bash
-cd app
-python main.py
-```
-
-The AI service will start on `http://localhost:5000`
-
-You should see:
-```
- * Running on http://0.0.0.0:5000
-```
-
-### Step 3: Setup Spring Boot Backend
-
-#### 3.1 Build the Project
-
-```bash
-cd backend-springboot
-mvn clean install
-```
-
-This will download all dependencies and compile the project (first run may take 5-10 minutes).
-
-#### 3.2 Run Spring Boot Application
-
-```bash
-mvn spring-boot:run
-```
-
-The backend will start on `http://localhost:8080/api`
-
-You should see:
-```
-Started LegalDocumentAnalyzerApplication in X seconds
-```
-
-### Step 4: Setup Frontend
-
-#### 4.1 Serve Frontend Files
-
-Option A - Using Python (if available):
-```bash
-cd frontend
-python -m http.server 3000
-```
-
-Option B - Using Node.js (if installed):
-```bash
-cd frontend
-npx http-server -p 3000
-```
-
-Option C - Using VS Code Live Server:
-- Install "Live Server" extension
-- Right-click index.html → Open With Live Server
-
-Frontend will be available at `http://localhost:3000` (or as shown in your server)
+Run `run-all.bat` on Windows. If you start services manually, first start MongoDB,
+then run the AI and auth services from their Python environments after installing
+their respective `requirements.txt`. Set the same `JWT_SECRET_KEY` for the auth
+service and Spring. Launch Spring with `mvn spring-boot:run` from
+`backend-springboot`. Install the frontend with `npm ci` and launch it with
+`npm run dev -- --host 127.0.0.1` from `frontend` to enable the API proxy.
 
 ## ✅ Verification
 
@@ -229,8 +225,11 @@ Upload a test document to verify all components work together.
 
 #### Upload and Analyze Document
 
+Set `TOKEN` to the access token returned by `/api/auth/login` first.
+
 ```bash
 curl -X POST http://localhost:8080/api/documents/analyze \
+  -H "Authorization: Bearer $TOKEN" \
   -F "file=@sample-documents/rental-agreement.txt" \
   -H "Accept: application/json"
 ```
@@ -428,8 +427,8 @@ Edit `app/main.py` to:
 ## 🔐 Security Considerations
 
 1. **Confidentiality**: Use HTTPS for production
-2. **Data Privacy**: Documents are processed in-memory only
-3. **Authentication**: Add JWT for production deployment
+2. **Data privacy**. Saved analysis history can include excerpts and is scoped to the signed-in account.
+3. **Authentication**. Document analysis and history require a valid JWT.
 4. **Input Validation**: File type and size validated
 5. **Non-Compete Clauses**: Honored as per deployment rules
 

@@ -556,32 +556,31 @@ server {
     ssl_certificate /etc/letsencrypt/live/legal-analyzer.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/legal-analyzer.example.com/privkey.pem;
 
-    location / {
-        proxy_pass http://localhost:3000;
+    location /api/auth/ {
+        proxy_pass http://127.0.0.1:5001;
     }
 
-    location /api {
-        proxy_pass http://localhost:8080/api;
+    location = /api/analyses {
+        proxy_pass http://127.0.0.1:5001;
+    }
+
+    location /api/documents/ {
+        proxy_pass http://127.0.0.1:8080;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
     }
 }
 ```
 
 ### Authentication & Authorization
 
-Add to Spring Boot for production:
+Flask issues signed access tokens and Spring Boot verifies them before analysis. The history API uses the same token to scope saved results to the signed-in account.
 
-```xml
-<dependency>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-security</artifactId>
-</dependency>
+The launch scripts generate a local signing secret. For manual startup or deployment, supply the same `JWT_SECRET_KEY` to Flask auth and Spring Boot. It must contain at least 32 UTF-8 bytes. Keep it in a private environment variable or secret manager. Rotating this value requires users to sign in again.
 
-<dependency>
-    <groupId>io.jsonwebtoken</groupId>
-    <artifactId>jjwt</artifactId>
-    <version>0.12.3</version>
-</dependency>
-```
+Keep the AI service on the internal network. The public frontend should send browser requests through its same-origin API proxy.
 
 ---
 

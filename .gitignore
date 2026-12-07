@@ -37,4 +37,6 @@ data/db/
 .DS_Store
 Thumbs.db
 .run/
-.run/
+
+# Tests
+.pytest_cache/

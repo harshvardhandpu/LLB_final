@@ -5,7 +5,8 @@ Complete API reference for Legal Document Analyzer
 ## Base URLs
 
 - **Backend API**: `http://localhost:8080/api`
-- **AI Service**: `http://localhost:5000`
+- **AI Service (internal)**: `http://localhost:5000`
+- **Auth Service**: `http://localhost:5001/api`
 
 ---
 
@@ -17,17 +18,21 @@ Complete API reference for Legal Document Analyzer
 
 **Base URL**: `http://localhost:8080/api/documents/analyze`
 
-**Description**: Upload a legal document (PDF or DOCX) for complete analysis
+**Description**: Upload a text-based PDF, DOCX or TXT document for analysis.
+
+To obtain an access token, send a JSON body with `username` and `password` to `POST /api/auth/login` on the auth service. Use the returned `token` as the Bearer token.
 
 **Request**:
 - **Content-Type**: multipart/form-data
 - **Parameter Name**: file
-- **File Types**: PDF, DOCX
+- **Authorization**: `Bearer <token>`
+- **File Types**: PDF, DOCX, TXT
 - **Max Size**: 50MB
 
 **Example - cURL**:
 ```bash
 curl -X POST http://localhost:8080/api/documents/analyze \
+  -H "Authorization: Bearer $LLB_ACCESS_TOKEN" \
   -F "file=@rental-agreement.pdf"
 ```
 
@@ -38,6 +43,7 @@ formData.append('file', fileInput.files[0]);
 
 fetch('http://localhost:8080/api/documents/analyze', {
   method: 'POST',
+  headers: { Authorization: `Bearer ${accessToken}` },
   body: formData
 })
 .then(response => response.json())
@@ -46,13 +52,16 @@ fetch('http://localhost:8080/api/documents/analyze', {
 
 **Example - Python Requests**:
 ```python
+import os
+
 import requests
 
-files = {'file': open('rental-agreement.pdf', 'rb')}
-response = requests.post(
-    'http://localhost:8080/api/documents/analyze',
-    files=files
-)
+with open("rental-agreement.pdf", "rb") as document:
+    response = requests.post(
+        "http://localhost:8080/api/documents/analyze",
+        headers={"Authorization": f"Bearer {os.environ['LLB_ACCESS_TOKEN']}"},
+        files={"file": document},
+    )
 print(response.json())
 ```
 
@@ -106,10 +115,10 @@ print(response.json())
 }
 ```
 
-**Error Response**: `500 Internal Server Error`
+**Error Response**: `422 Unprocessable Entity`
 ```json
 {
-  "error": "File processing failed: Invalid PDF",
+  "error": "This PDF has no readable text. Upload a text-based PDF, DOCX or TXT file.",
   "status": "failed"
 }
 ```
@@ -155,8 +164,9 @@ print(response.json())
       "method": "POST",
       "path": "/api/documents/analyze",
       "description": "Upload and analyze a legal document",
+      "authorization": "Bearer access token from the auth service",
       "parameters": {
-        "file": "MultipartFile (PDF or DOCX)"
+        "file": "MultipartFile (PDF, DOCX or TXT)"
       }
     }
   }
@@ -513,9 +523,13 @@ Individual risk object:
 **400 Bad Request** - Invalid input
 ```json
 {
-  "error": "Only PDF and DOCX files are supported"
+  "error": "Only PDF, DOCX and TXT files are supported"
 }
 ```
+
+**401 Unauthorized** - Access token missing, invalid or expired
+
+**422 Unprocessable Entity** - The document could not be read or has no extractable text
 
 **413 Payload Too Large** - File exceeds limit
 ```json
@@ -633,6 +647,7 @@ formData.append('file', file);
 
 fetch('http://localhost:8080/api/documents/analyze', {
   method: 'POST',
+  headers: { Authorization: `Bearer ${accessToken}` },
   body: formData
 })
 .then(response => response.json())

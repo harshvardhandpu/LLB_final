@@ -5,11 +5,11 @@ import com.legalanalyzer.model.KeyClause;
 import com.legalanalyzer.model.Risk;
 import com.legalanalyzer.util.AIServiceClient;
 import com.legalanalyzer.util.DocumentParser;
+import com.legalanalyzer.util.DocumentParser.InvalidDocumentException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
-import java.io.IOException;
 import java.util.*;
 
 /**
@@ -27,17 +27,17 @@ public class DocumentAnalysisService {
     /**
      * Main method to analyze a legal document
      */
-    public AnalysisResponse analyzeDocument(MultipartFile file) throws IOException {
+    public AnalysisResponse analyzeDocument(MultipartFile file) throws InvalidDocumentException {
         AnalysisResponse response = new AnalysisResponse();
         response.setFileName(file.getOriginalFilename());
         response.setAnalysisTimestamp(System.currentTimeMillis());
         response.setStatus("processing");
 
+        String extractedText = documentParser.extractText(file);
+        response.setOriginalText(extractedText);
+        response.setDocumentLength(extractedText.length());
+
         try {
-            // Extract text from file
-            String extractedText = documentParser.extractText(file);
-            response.setOriginalText(extractedText);
-            response.setDocumentLength(extractedText.length());
 
             // Limit text for processing (max 16k tokens roughly = ~64k chars)
             String processText = extractedText.length() > 65000 
@@ -62,6 +62,7 @@ public class DocumentAnalysisService {
             response.setObligations(getMapList(analysisResult, "obligations"));
             response.setQuestionsToAsk(getStringList(analysisResult, "questions_to_ask"));
             response.setGlossary(getStringMapList(analysisResult, "glossary"));
+            response.setAnalysisMode(getString(analysisResult, "analysis_mode"));
 
             // Process clauses
             List<KeyClause> keyClauses = processKeyClauses(getList(analysisResult, "key_clauses"));

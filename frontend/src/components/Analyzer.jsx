@@ -1,14 +1,23 @@
 import { useState, useRef } from 'react';
+import CodexReview from './CodexReview.jsx';
+import SourceEvidence, { SourceButton } from './SourceEvidence.jsx';
+import { findSourceMatches } from '../sourceEvidence.js';
 
-const API_URL = 'http://localhost:8080/api';
+const API_URL = '/api';
 
-function Analyzer({ user, onLogout }) {
+function Analyzer({ user, token, onLogout }) {
   const [file, setFile] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [results, setResults] = useState(null);
-  const [startTime, setStartTime] = useState(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState(null);
+  const [evidence, setEvidence] = useState(null);
   const fileInputRef = useRef(null);
+  const source = results?.originalText;
+
+  const openEvidence = ({ label, excerpt }) => {
+    setEvidence({ label, matches: findSourceMatches(source, excerpt) });
+  };
 
   const formatFileSize = (bytes) => {
     if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
@@ -36,8 +45,9 @@ function Analyzer({ user, onLogout }) {
     const selected = files[0];
     setFile(selected);
 
-    if (!selected.name.toLowerCase().endsWith('.pdf') && !selected.name.toLowerCase().endsWith('.docx')) {
-      setError('Only PDF and DOCX files are supported');
+    const lowerName = selected.name.toLowerCase();
+    if (!['.pdf', '.docx', '.txt'].some(ext => lowerName.endsWith(ext))) {
+      setError('Only PDF, DOCX and TXT files are supported');
       return;
     }
     if (selected.size > 50 * 1024 * 1024) {
@@ -45,9 +55,13 @@ function Analyzer({ user, onLogout }) {
       return;
     }
 
+    const authHeaders = { Authorization: `Bearer ${token}` };
     setLoading(true);
     setError('');
-    setStartTime(Date.now());
+    setResults(null);
+    setEvidence(null);
+    setElapsedSeconds(null);
+    const startedAt = Date.now();
 
     try {
       const formData = new FormData();
@@ -55,14 +69,17 @@ function Analyzer({ user, onLogout }) {
       
       const response = await fetch(`${API_URL}/documents/analyze`, {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('token')}`
-        },
+        headers: authHeaders,
         body: formData
       });
+
+      if (response.status === 401) {
+        onLogout();
+        return;
+      }
       
       if (!response.ok) {
-        const err = await response.json();
+        const err = await response.json().catch(() => ({}));
         throw new Error(err.error || 'Analysis failed');
       }
       
@@ -72,20 +89,21 @@ function Analyzer({ user, onLogout }) {
       }
       
       data.fileName = selected.name;
+      setElapsedSeconds((Date.now() - startedAt) / 1000);
       setResults(data);
 
-      // Save to MongoDB via auth-service
       try {
-        await fetch('http://localhost:5001/api/analyses', {
+        const saved = await fetch(`${API_URL}/analyses`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${localStorage.getItem('token')}`
+            ...authHeaders
           },
           body: JSON.stringify(data)
         });
-      } catch (saveErr) {
-        console.error("Failed to save analysis to history:", saveErr);
+        if (!saved.ok) setError('Analysis completed, but could not be saved to history.');
+      } catch {
+        setError('Analysis completed, but could not be saved to history.');
       }
 
     } catch (err) {
@@ -98,8 +116,14 @@ function Analyzer({ user, onLogout }) {
   const resetUI = () => {
     setFile(null);
     setResults(null);
+    setEvidence(null);
     setError('');
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const goToUpload = () => {
+    if (results || error) resetUI();
+    document.getElementById('document-workspace')?.scrollIntoView({ behavior: 'smooth' });
   };
 
   const downloadReport = () => {
@@ -129,7 +153,7 @@ function Analyzer({ user, onLogout }) {
             <p className="subtitle">Welcome back, <strong>{user?.username}</strong>. LexiCore is ready to transform your complex contracts into structured, actionable insights.</p>
 
             <div className="hero-actions">
-              <button className="btn btn-primary" onClick={() => document.getElementById('uploadSection').scrollIntoView({behavior: 'smooth'})}>Analyze Document</button>
+              <button className="btn btn-primary" onClick={goToUpload} disabled={loading}>Analyze Document</button>
               <div className="hero-trust">
                 <span className="trust-dot"></span>
                 Enterprise-grade document intelligence suite
@@ -179,7 +203,7 @@ function Analyzer({ user, onLogout }) {
           </aside>
         </header>
 
-        <main className="main-content">
+        <main className="main-content" id="document-workspace">
           <section className="process-strip" aria-label="How it works">
             <div className="process-step">
               <span className="step-index">01</span>
@@ -227,12 +251,12 @@ function Analyzer({ user, onLogout }) {
                     <p className="upload-description">Drag and drop your legal document or click anywhere in this panel to select a file for analysis.</p>
 
                     <div className="upload-meta">
-                      <span className="meta-chip">PDF / DOCX</span>
+                      <span className="meta-chip">PDF / DOCX / TXT</span>
                       <span className="meta-chip">Up to 50MB</span>
                       <span className="meta-chip">Summary + risk review</span>
                     </div>
 
-                    <input type="file" ref={fileInputRef} onChange={handleFileSelect} accept=".pdf,.docx" hidden />
+                    <input type="file" ref={fileInputRef} onChange={handleFileSelect} accept=".pdf,.docx,.txt" hidden />
                     <button className="btn btn-primary" onClick={(e) => { e.stopPropagation(); fileInputRef.current?.click(); }}>Choose Document</button>
 
                     {file && (
@@ -263,9 +287,9 @@ function Analyzer({ user, onLogout }) {
             <section className="error-section" role="alert">
               <div className="error-message">
                 <p className="section-kicker">Something went wrong</p>
-                <h2>We could not analyze that document</h2>
+                <h2>{results ? 'History could not be updated' : 'We could not analyze that document'}</h2>
                 <p>{error}</p>
-                <button className="btn btn-secondary" onClick={resetUI}>Try Again</button>
+                {!results && <button className="btn btn-secondary" onClick={resetUI}>Try Again</button>}
               </div>
             </section>
           )}
@@ -301,11 +325,57 @@ function Analyzer({ user, onLogout }) {
                 <div className="summary-content">{results.summary || 'No summary generated'}</div>
               </div>
 
+              {source && (
+                <CodexReview
+                  source={source}
+                  token={token}
+                  signerRole={results.analysis_overview?.signer_context}
+                  onOpenEvidence={openEvidence}
+                />
+              )}
+
+              {results.plain_language_guide && Object.keys(results.plain_language_guide).length > 0 && (
+                <div className="card">
+                  <h2>Plain-Language Guide</h2>
+                  <div className="info-grid">
+                    {results.plain_language_guide.what_this_is && <div className="info-item"><strong>What this is</strong><span>{results.plain_language_guide.what_this_is}</span></div>}
+                    {results.plain_language_guide.biggest_watchout && <div className="info-item"><strong>Biggest watch-out</strong><span>{results.plain_language_guide.biggest_watchout}</span></div>}
+                    {results.plain_language_guide.practical_next_step && <div className="info-item"><strong>Practical next step</strong><span>{results.plain_language_guide.practical_next_step}</span></div>}
+                  </div>
+                </div>
+              )}
+
+              <div className="card">
+                <h2>Simplified Explanation</h2>
+                <div className="summary-content">{results.simplified_text || 'No simplified text generated'}</div>
+              </div>
+
+              <div className="card">
+                <h2>Extracted Entities</h2>
+                <div className="info-grid">
+                  {[
+                    ['Parties', results.extracted_entities?.parties],
+                    ['Dates', results.extracted_entities?.dates],
+                    ['Amounts', results.extracted_entities?.amounts],
+                    ['Locations', results.extracted_entities?.locations],
+                  ].map(([label, values]) => (
+                    <div className="info-item" key={label}>
+                      <strong>{label}</strong>
+                      <span>{Array.isArray(values) && values.length > 0 ? values.join(' • ') : 'None found'}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
               <div className="card info-card">
                 <h2>Key Information</h2>
                 <div className="info-grid">
-                  <div className="info-item"><strong>Document Size</strong><span>{formatFileSize(results.document_length)}</span></div>
-                  <div className="info-item"><strong>Analysis Time</strong><span>{((Date.now() - startTime) / 1000).toFixed(2)}s</span></div>
+                  <div className="info-item"><strong>File Size</strong><span>{formatFileSize(file?.size)}</span></div>
+                  <div className="info-item"><strong>Extracted Text</strong><span>{(results.document_length || 0).toLocaleString()} characters</span></div>
+                  <div className="info-item"><strong>Analysis Time</strong><span>{elapsedSeconds != null ? `${elapsedSeconds.toFixed(2)}s` : 'N/A'}</span></div>
+                  {results.analysis_mode && results.analysis_mode !== 'ai_models' && (
+                    <div className="info-item"><strong>Analysis Mode</strong><span>Rule-based fallback (AI models not loaded)</span></div>
+                  )}
                   <div className="info-item"><strong>File Name</strong><span>{results.fileName || file?.name || 'Unknown'}</span></div>
                 </div>
               </div>
@@ -325,9 +395,10 @@ function Analyzer({ user, onLogout }) {
                         <h3>{risk.risk_title}</h3>
                         <p><strong>Why it's risky:</strong> {risk.why_this_is_risky}</p>
                         <p><strong>Recommendation:</strong> {risk.recommendation}</p>
-                        <div style={{ background: 'rgba(0,0,0,0.2)', padding: '10px', borderRadius: '6px', fontSize: '0.9rem', fontStyle: 'italic', borderLeft: '3px solid var(--danger)' }}>
-                          "{risk.clause}"
-                        </div>
+                        {risk.clause && risk.clause !== 'Missing' && (
+                          <div className="source-quote source-quote-risk">“{risk.clause}”</div>
+                        )}
+                        <SourceButton label={risk.risk_title} excerpt={risk.clause} source={source} onOpen={openEvidence} />
                       </div>
                     ))}
                   </div>
@@ -343,17 +414,65 @@ function Analyzer({ user, onLogout }) {
                         <div>
                           <span className="clause-type">{formatLabel(clause.type)}</span>
                           {clause.is_risky && (
-                            <span className="risk-severity risk-severity-high" style={{ marginLeft: '10px' }}>Risky</span>
+                            <span className="risk-severity risk-severity-medium" style={{ marginLeft: '10px' }}>Review</span>
                           )}
                         </div>
                         <p><strong>Section:</strong> {clause.section}</p>
                         <p style={{ color: 'var(--text-muted)' }}>{clause.explanation}</p>
-                        <div style={{ background: 'rgba(0,0,0,0.2)', padding: '10px', borderRadius: '6px', fontSize: '0.9rem', fontFamily: 'var(--font-mono, monospace)', borderLeft: '3px solid var(--primary-soft)' }}>
-                          "{clause.text}..."
-                        </div>
+                        <div className="source-quote">“{clause.text}”</div>
+                        <SourceButton label={clause.section} excerpt={clause.text} source={source} onOpen={openEvidence} />
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {results.obligations && results.obligations.length > 0 && (
+                <div className="card">
+                  <h2>Key Obligations</h2>
+                  <div className="clauses-content">
+                    {results.obligations.map((ob, index) => (
+                      <div className="clause-item" key={`ob-${index}`}>
+                        <div>
+                          <span className="clause-type">{ob.responsible_party}</span>
+                          <span className={`risk-severity risk-severity-${ob.importance === 'high' ? 'high' : ob.importance === 'low' ? 'low' : 'medium'}`} style={{ marginLeft: '10px' }}>{formatLabel(ob.importance)} importance</span>
+                        </div>
+                        <p>{ob.action}</p>
+                        <p style={{ color: 'var(--text-muted)' }}><strong>When:</strong> {ob.due_or_trigger} · <strong>Section:</strong> {ob.section}</p>
+                        <SourceButton label={ob.section} excerpt={ob.source_excerpt} source={source} onOpen={openEvidence} />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {((results.pros && results.pros.length > 0) || (results.cons && results.cons.length > 0)) && (
+                <div className="card">
+                  <h2>Pros &amp; Cons</h2>
+                  <div className="info-grid">
+                    <div className="info-item"><strong>Favourable</strong><span>{(results.pros || []).join(' ')}</span></div>
+                    <div className="info-item"><strong>Unfavourable</strong><span>{(results.cons || []).join(' ')}</span></div>
+                  </div>
+                </div>
+              )}
+
+              {results.glossary && results.glossary.length > 0 && (
+                <div className="card">
+                  <h2>Legal Terms Explained</h2>
+                  <div className="info-grid">
+                    {results.glossary.map((g, index) => (
+                      <div className="info-item" key={`g-${index}`}><strong>{g.term}</strong><span>{g.meaning}</span></div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {results.questions_to_ask && results.questions_to_ask.length > 0 && (
+                <div className="card">
+                  <h2>Questions to Ask Before Signing</h2>
+                  <ul style={{ paddingLeft: '20px', lineHeight: 1.7 }}>
+                    {results.questions_to_ask.map((q, index) => <li key={`q-${index}`}>{q}</li>)}
+                  </ul>
                 </div>
               )}
 
@@ -361,6 +480,15 @@ function Analyzer({ user, onLogout }) {
                 <button className="btn btn-primary" onClick={downloadReport}>Download Report</button>
                 <button className="btn btn-secondary" onClick={resetUI}>Analyze Another</button>
               </div>
+              {evidence && (
+                <SourceEvidence
+                  source={source}
+                  fileName={results.fileName}
+                  label={evidence.label}
+                  matches={evidence.matches}
+                  onClose={() => setEvidence(null)}
+                />
+              )}
             </section>
           )}
         </main>

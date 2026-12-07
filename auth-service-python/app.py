@@ -3,19 +3,25 @@ from flask_pymongo import PyMongo
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity
 from flask_cors import CORS
-from datetime import timedelta, datetime
+from datetime import timedelta, datetime, timezone
 import os
 from bson import ObjectId
+from codex_review import review_api
 
 app = Flask(__name__)
 CORS(app, resources={r"/api/*": {"origins": ["http://localhost:3000", "http://localhost:5173", "http://localhost:5174"]}})
 
 app.config["MONGO_URI"] = os.environ.get("MONGO_URI", "mongodb://localhost:27017/llb_mini")
-app.config["JWT_SECRET_KEY"] = os.environ.get("JWT_SECRET_KEY", "super-secret-jwt-key")
+secret = os.environ.get("JWT_SECRET_KEY", "")
+if not secret.strip() or len(secret.encode("utf-8")) < 32:
+    raise RuntimeError("JWT_SECRET_KEY must contain at least 32 UTF-8 bytes")
+app.config["JWT_SECRET_KEY"] = secret
+app.config["JWT_ALGORITHM"] = "HS256"
 app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(hours=24)
 
 mongo = PyMongo(app)
 jwt = JWTManager(app)
+app.register_blueprint(review_api)
 
 @app.route('/api/auth/health', methods=['GET'])
 def health():
@@ -27,13 +33,18 @@ def health():
 
 @app.route('/api/auth/register', methods=['POST'])
 def register():
-    data = request.get_json()
-    username = data.get('username')
-    email = data.get('email')
-    password = data.get('password')
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not all(isinstance(data.get(field), str) for field in ('username', 'email', 'password')):
+        return jsonify({"error": "Missing required fields"}), 400
+    username = data['username'].strip()
+    email = data['email'].strip()
+    password = data['password']
 
     if not username or not email or not password:
         return jsonify({"error": "Missing required fields"}), 400
+
+    if len(password) < 6:
+        return jsonify({"error": "Password must be at least 6 characters"}), 400
 
     if mongo.db.users.find_one({"$or": [{"username": username}, {"email": email}]}):
         return jsonify({"error": "Username or email already exists"}), 409
@@ -56,9 +67,14 @@ def register():
 
 @app.route('/api/auth/login', methods=['POST'])
 def login():
-    data = request.get_json()
-    username = data.get('username')
-    password = data.get('password')
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not all(isinstance(data.get(field), str) for field in ('username', 'password')):
+        return jsonify({"error": "Username and password are required"}), 400
+    username = data['username'].strip()
+    password = data['password']
+
+    if not username or not password:
+        return jsonify({"error": "Username and password are required"}), 400
 
     user = mongo.db.users.find_one({"username": username})
 
@@ -89,9 +105,9 @@ def get_user():
 @jwt_required()
 def save_analysis():
     current_user_id = get_jwt_identity()
-    data = request.get_json()
+    data = request.get_json(silent=True)
     
-    if not data:
+    if not data or not isinstance(data, dict):
         return jsonify({"error": "No analysis data provided"}), 400
         
     analysis_record = {
@@ -99,7 +115,7 @@ def save_analysis():
         "file_name": data.get("fileName", "Unknown"),
         "document_size": data.get("document_length", 0),
         "analysis_data": data,
-        "created_at": datetime.utcnow()
+        "created_at": datetime.now(timezone.utc)
     }
     
     result = mongo.db.analyses.insert_one(analysis_record)
@@ -123,4 +139,6 @@ def get_analyses():
     return jsonify({"analyses": result}), 200
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5001, debug=os.environ.get("FLASK_DEBUG") == "1")
+    app.run(host=os.environ.get("AUTH_HOST", "127.0.0.1"),
+            port=int(os.environ.get("AUTH_PORT", "5001")),
+            debug=os.environ.get("FLASK_DEBUG") == "1")

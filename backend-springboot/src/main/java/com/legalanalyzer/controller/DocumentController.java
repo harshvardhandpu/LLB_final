@@ -2,14 +2,15 @@ package com.legalanalyzer.controller;
 
 import com.legalanalyzer.model.AnalysisResponse;
 import com.legalanalyzer.service.DocumentAnalysisService;
+import com.legalanalyzer.util.DocumentParser.InvalidDocumentException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
-import java.io.IOException;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -37,10 +38,10 @@ public class DocumentController {
             }
 
             String fileName = file.getOriginalFilename();
-            if (fileName == null || (!fileName.toLowerCase().endsWith(".pdf") && 
-                !fileName.toLowerCase().endsWith(".docx"))) {
+            String lowerName = fileName == null ? "" : fileName.toLowerCase(Locale.ROOT);
+            if (!lowerName.endsWith(".pdf") && !lowerName.endsWith(".docx") && !lowerName.endsWith(".txt")) {
                 return ResponseEntity.badRequest()
-                    .body(Map.of("error", "Only PDF and DOCX files are supported"));
+                    .body(Map.of("error", "Only PDF, DOCX and TXT files are supported"));
             }
 
             // Analyze document
@@ -53,12 +54,9 @@ public class DocumentController {
 
             return ResponseEntity.ok(analysisResponse);
 
-        } catch (IOException e) {
-            Map<String, Object> errorResponse = new HashMap<>();
-            errorResponse.put("error", "File processing failed: " + e.getMessage());
-            errorResponse.put("status", "failed");
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                .body(errorResponse);
+        } catch (InvalidDocumentException exception) {
+            return ResponseEntity.unprocessableEntity()
+                    .body(Map.of("status", "failed", "error", exception.getMessage()));
         }
     }
 
@@ -91,8 +89,9 @@ public class DocumentController {
         analyze.put("method", "POST");
         analyze.put("path", "/api/documents/analyze");
         analyze.put("description", "Upload and analyze a legal document");
+        analyze.put("authorization", "Bearer access token from the auth service");
         analyze.put("parameters", Map.of(
-            "file", "MultipartFile (PDF or DOCX)"
+            "file", "MultipartFile (PDF, DOCX or TXT)"
         ));
         endpoints.put("analyze", analyze);
         
