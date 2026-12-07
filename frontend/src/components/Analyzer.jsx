@@ -304,6 +304,39 @@ function Analyzer({ user, onLogout }) {
                 <div className="summary-content">{results.summary || 'No summary generated'}</div>
               </div>
 
+              {results.plain_language_guide && Object.keys(results.plain_language_guide).length > 0 && (
+                <div className="card">
+                  <h2>Plain-Language Guide</h2>
+                  <div className="info-grid">
+                    {results.plain_language_guide.what_this_is && <div className="info-item"><strong>What this is</strong><span>{results.plain_language_guide.what_this_is}</span></div>}
+                    {results.plain_language_guide.biggest_watchout && <div className="info-item"><strong>Biggest watch-out</strong><span>{results.plain_language_guide.biggest_watchout}</span></div>}
+                    {results.plain_language_guide.practical_next_step && <div className="info-item"><strong>Practical next step</strong><span>{results.plain_language_guide.practical_next_step}</span></div>}
+                  </div>
+                </div>
+              )}
+
+              <div className="card">
+                <h2>Simplified Explanation</h2>
+                <div className="summary-content">{results.simplified_text || 'No simplified text generated'}</div>
+              </div>
+
+              <div className="card">
+                <h2>Extracted Entities</h2>
+                <div className="info-grid">
+                  {[
+                    ['Parties', results.extracted_entities?.parties],
+                    ['Dates', results.extracted_entities?.dates],
+                    ['Amounts', results.extracted_entities?.amounts],
+                    ['Locations', results.extracted_entities?.locations],
+                  ].map(([label, values]) => (
+                    <div className="info-item" key={label}>
+                      <strong>{label}</strong>
+                      <span>{Array.isArray(values) && values.length > 0 ? values.join(' • ') : 'None found'}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
               <div className="card info-card">
                 <h2>Key Information</h2>
                 <div className="info-grid">
@@ -361,6 +394,54 @@ function Analyzer({ user, onLogout }) {
                       </div>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {results.obligations && results.obligations.length > 0 && (
+                <div className="card">
+                  <h2>Key Obligations</h2>
+                  <div className="clauses-content">
+                    {results.obligations.map((ob, index) => (
+                      <div className="clause-item" key={`ob-${index}`}>
+                        <div>
+                          <span className="clause-type">{ob.responsible_party}</span>
+                          <span className={`risk-severity risk-severity-${ob.importance === 'high' ? 'high' : ob.importance === 'low' ? 'low' : 'medium'}`} style={{ marginLeft: '10px' }}>{formatLabel(ob.importance)} importance</span>
+                        </div>
+                        <p>{ob.action}</p>
+                        <p style={{ color: 'var(--text-muted)' }}><strong>When:</strong> {ob.due_or_trigger} · <strong>Section:</strong> {ob.section}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {((results.pros && results.pros.length > 0) || (results.cons && results.cons.length > 0)) && (
+                <div className="card">
+                  <h2>Pros &amp; Cons</h2>
+                  <div className="info-grid">
+                    <div className="info-item"><strong>Favourable</strong><span>{(results.pros || []).join(' ')}</span></div>
+                    <div className="info-item"><strong>Unfavourable</strong><span>{(results.cons || []).join(' ')}</span></div>
+                  </div>
+                </div>
+              )}
+
+              {results.glossary && results.glossary.length > 0 && (
+                <div className="card">
+                  <h2>Legal Terms Explained</h2>
+                  <div className="info-grid">
+                    {results.glossary.map((g, index) => (
+                      <div className="info-item" key={`g-${index}`}><strong>{g.term}</strong><span>{g.meaning}</span></div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {results.questions_to_ask && results.questions_to_ask.length > 0 && (
+                <div className="card">
+                  <h2>Questions to Ask Before Signing</h2>
+                  <ul style={{ paddingLeft: '20px', lineHeight: 1.7 }}>
+                    {results.questions_to_ask.map((q, index) => <li key={`q-${index}`}>{q}</li>)}
+                  </ul>
                 </div>
               )}
 

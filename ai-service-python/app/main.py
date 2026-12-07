@@ -136,8 +136,11 @@ OBLIGATION_PATTERNS = [
 ]
 
 MODEL_SPECS = {
-    'summarizer': ('summarization', 'sshleifer/distilbart-cnn-12-6'),
-    'zero_shot_classifier': ('zero-shot-classification', 'valhalla/distilbart-mnli-12-3'),
+    # Defaults are the distilled BART models (faster on CPU). To use the full models named
+    # in the project synopsis, set SUMMARIZER_MODEL=facebook/bart-large-cnn and
+    # CLASSIFIER_MODEL=facebook/bart-large-mnli before starting the service.
+    'summarizer': ('summarization', os.environ.get('SUMMARIZER_MODEL', 'sshleifer/distilbart-cnn-12-6')),
+    'zero_shot_classifier': ('zero-shot-classification', os.environ.get('CLASSIFIER_MODEL', 'valhalla/distilbart-mnli-12-3')),
 }
 model_load_errors = {}
 

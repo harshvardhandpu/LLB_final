@@ -868,6 +868,12 @@ body::before {
 }
 
 .clause-severity-critical,
+.risk-severity-critical {
+    background: rgba(220, 38, 38, 0.35);
+    color: #fee2e2;
+    border: 1px solid rgba(220, 38, 38, 0.6);
+}
+
 .risk-severity-high,
 .clause-severity-high {
     background: var(--danger-soft, rgba(239, 68, 68, 0.2));
