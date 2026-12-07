@@ -1372,7 +1372,9 @@ def analyze_pros_cons(text):
 
 def extract_due_or_trigger(sentence):
     match = re.search(
-        r'\b(within \d+ days?|after \d+ days?|before [^.,;]+|on or before [^.,;]+|upon [^.,;]+|monthly|annually|immediately|at any time|with \d+ days? notice)\b',
+        r'\b((?:\d+|[a-z]+(?:-[a-z]+)?) (?:business |calendar )?days? (?:before|after) [^.,;]+'
+        r'|within \d+ days?|after \d+ days?|before [^.,;]+|on or before [^.,;]+'
+        r'|upon [^.,;]+|monthly|annually|immediately|at any time|with \d+ days? notice)\b',
         sentence,
         re.IGNORECASE
     )
@@ -1407,7 +1409,9 @@ def extract_obligations(text):
     sections = split_into_legal_sections(text)
 
     for section in sections[:18]:
-        sentences = re.split(r'(?<=[.!?])\s+', normalize_whitespace(section['text']))
+        sentences = (
+            sentence for unit in clause_units(section['text']) for sentence in SENTENCE_SPLIT.split(unit)
+        )
         for sentence in sentences:
             if len(sentence) < 35:
                 continue

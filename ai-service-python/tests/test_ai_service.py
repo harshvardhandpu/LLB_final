@@ -416,3 +416,15 @@ def test_office_notice_is_not_termination_notice():
 def test_monetary_entities_recognize_inr_and_reject_identifier_suffixes():
     entities = main.extract_entities('The ledger ID is PRs1000. The fee is INR 1,250.75 and the deposit is Rs. 800.')
     assert entities['amounts'] == ['INR 1,250.75', 'Rs. 800']
+
+
+def test_obligation_evidence_preserves_amount_and_due_date_across_pdf_line_break():
+    text = (
+        'WORKSHOP HIRE AGREEMENT\n\n2. PAYMENT TERMS\n'
+        '2.1 The Studio shall pay a venue hire fee of Rs.\n'
+        '18,000 seven days before the workshop begins.'
+    )
+    obligation, = main.extract_obligations(text)
+    assert obligation['action'].startswith('2.1 The Studio')
+    assert 'Rs. 18,000 seven days' in obligation['source_excerpt']
+    assert obligation['due_or_trigger'] == 'seven days before the workshop begins'
